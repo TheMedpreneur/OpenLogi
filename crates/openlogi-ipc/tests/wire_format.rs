@@ -119,7 +119,7 @@ fn representative_smartshift_status() -> SmartShiftStatus {
 /// unreleased version and leave this pin alone (`crates/openlogi-ipc/AGENTS.md`).
 #[test]
 fn protocol_version_is_pinned() {
-    assert_eq!(PROTOCOL_VERSION, 46);
+    assert_eq!(PROTOCOL_VERSION, 47);
 }
 
 #[test]
@@ -711,11 +711,12 @@ fn agent_snapshot() {
         flow: FlowStatus::default(),
         // A digest: 32 bytes as they are, with no length in front.
         config_revision: ConfigRevision::of(""),
+        consoles: Vec::new(),
     };
     assert_wire(
         &snapshot,
         "010001010705302e362e360100000000000000000000000000\
-         e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+         e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85500",
     );
 
     // The observation is the snapshot with its generation in front.
@@ -726,7 +727,7 @@ fn agent_snapshot() {
     assert_wire(
         &observed,
         "03010001010705302e362e360100000000000000000000000000\
-         e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+         e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85500",
     );
 }
 

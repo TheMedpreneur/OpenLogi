@@ -459,6 +459,69 @@ impl Agent for TestAgent {
         unreachable!("profile capture must not drive the Actions Ring")
     }
 
+    async fn console_pin_profile(
+        self,
+        _: TarpcContext,
+        _serial: String,
+        _profile_id: Option<String>,
+    ) -> Result<(), String> {
+        unreachable!("profile capture must not drive consoles")
+    }
+
+    async fn console_set_workspace(
+        self,
+        _: TarpcContext,
+        _serial: String,
+        _workspace: usize,
+    ) -> Result<(), String> {
+        unreachable!("profile capture must not drive consoles")
+    }
+
+    async fn console_set_keys_live(
+        self,
+        _: TarpcContext,
+        _serial: String,
+        _live: bool,
+    ) -> Result<(), String> {
+        unreachable!("profile capture must not drive consoles")
+    }
+
+    async fn console_set_brightness(
+        self,
+        _: TarpcContext,
+        _serial: String,
+        _percent: u8,
+    ) -> Result<(), String> {
+        unreachable!("profile capture must not drive consoles")
+    }
+
+    async fn console_trigger_haptic(
+        self,
+        _: TarpcContext,
+        _serial: String,
+        _waveform: u8,
+    ) -> Result<(), String> {
+        unreachable!("profile capture must not drive consoles")
+    }
+
+    async fn console_import_lp5(self, _: TarpcContext, _path: String) -> Result<String, String> {
+        unreachable!("profile capture must not drive consoles")
+    }
+
+    async fn console_invoke_bridge(
+        self,
+        _: TarpcContext,
+        _app: String,
+        _op: String,
+        _args_json: String,
+    ) -> Result<(), String> {
+        unreachable!("profile capture must not drive consoles")
+    }
+
+    async fn console_reload_profiles(self, _: TarpcContext) -> Result<(), String> {
+        unreachable!("profile capture must not drive consoles")
+    }
+
     async fn reload_saved_config(
         self,
         _: TarpcContext,
@@ -638,6 +701,7 @@ fn fixture_agent_with(edit: impl FnOnce(&mut DeviceProfile)) -> TestAgent {
         lights: Vec::new(),
         flow: FlowStatus::default(),
         config_revision: openlogi_core::config::ConfigRevision::default(),
+        consoles: Vec::new(),
     };
     TestAgent::from_profile(profile, snapshot)
 }

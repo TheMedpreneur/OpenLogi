@@ -60,6 +60,9 @@ pub enum DeviceKind {
     /// This is an identity hint only. UI controls are gated by the dedicated
     /// light capability descriptor, never by this variant alone.
     Light,
+    /// Standalone creative console (Loupedeck CT/Live, Razer Stream Controller,
+    /// MX Creative Console) with LCD tiles, rotary encoders, and optional haptics.
+    Console,
 }
 
 impl DeviceKind {
@@ -95,6 +98,7 @@ impl DeviceKind {
             "headset" => Some(Self::Headset),
             "camera" => Some(Self::Camera),
             "light" | "lighting" | "illumination_light" => Some(Self::Light),
+            "console" | "loupedeck" | "creative_console" => Some(Self::Console),
             _ => None,
         }
     }
@@ -118,8 +122,29 @@ impl DeviceKind {
             Self::Camera => "camera.camera",
             Self::Unknown => "device.device",
             Self::Light => "device.lighting",
+            Self::Console => "device.console",
         }
     }
+}
+
+/// Normalized hardware capabilities for a standalone creative console
+/// (Loupedeck CT/Live, Razer Stream Controller, MX Creative Console).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConsoleCapabilities {
+    /// Number of columns in the central LCD touch grid.
+    pub grid_cols: u8,
+    /// Number of rows in the central LCD touch grid.
+    pub grid_rows: u8,
+    /// Number of vertical LCD side strips.
+    pub side_strips: u8,
+    /// Number of rotary encoders.
+    pub encoders: u8,
+    /// Whether the console includes a central touch wheel display.
+    pub has_wheel: bool,
+    /// Number of physical RGB buttons.
+    pub rgb_buttons: u8,
+    /// Whether the console supports programmable haptic feedback.
+    pub haptics: bool,
 }
 
 /// What a device can be *configured* to do, derived from the HID++ feature

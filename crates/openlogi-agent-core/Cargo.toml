@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 axwatch = { workspace = true }
 openlogi-core = { path = "../openlogi-core", features = ["worker"] }
+openlogi-console = { workspace = true }
 openlogi-flow = { path = "../openlogi-flow" }
 openlogi-inject = { path = "../openlogi-inject" }
 openlogi-hid = { path = "../openlogi-hid" }
@@ -27,6 +28,7 @@ backon = { workspace = true }
 # the keypad's image write carries. resvg matches the version gpui links.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 resvg = { version = "0.46", default-features = false }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

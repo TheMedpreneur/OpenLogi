@@ -7,6 +7,7 @@ pub mod api;
 pub mod assets;
 pub mod backlight;
 pub mod camera;
+pub mod console;
 pub mod diag;
 pub mod fixture;
 #[cfg(target_os = "macos")]
@@ -39,6 +40,9 @@ pub enum Command {
     /// Inspect and control standalone Logitech lights.
     #[command(subcommand)]
     Light(light::LightCmd),
+    /// Inspect and control Loupedeck / creative consoles and app bridges.
+    #[command(subcommand)]
+    Console(console::ConsoleCmd),
 }
 
 impl Command {
@@ -60,6 +64,7 @@ impl Command {
             Self::Diag(cmd) => cmd.run().await?,
             Self::Fixture(cmd) => cmd.run().await?,
             Self::Light(cmd) => cmd.run().await?,
+            Self::Console(cmd) => cmd.run().await?,
         }
         Ok(ExitCode::SUCCESS)
     }

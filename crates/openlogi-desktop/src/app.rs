@@ -18,6 +18,7 @@ use tracing::info;
 use self::menu::{APP_KEY_CONTEXT, NavigateBack};
 use crate::features::action_ring::ActionRingPanel;
 use crate::features::audio::AudioPanel;
+use crate::features::console::{ConsoleHardwarePanel, ConsolePanel};
 use crate::features::camera::controls::{CameraControlsPanel, CameraPanelPart};
 use crate::features::camera::preview::CameraPreview;
 use crate::features::keyboard::disable_keys::DisableKeysPanel;
@@ -91,6 +92,10 @@ enum DetailTab {
     Light,
     /// Headset audio — sidetone.
     Audio,
+    /// Creative console — Loupedeck CT/Live hardware mockup & profile studio.
+    Console,
+    /// Creative console hardware settings (brightness, keys live, haptics) & local bridges.
+    ConsoleHardware,
     /// Device info and configuration.
     Device,
 }
@@ -137,6 +142,12 @@ impl DetailTab {
         // leads with the live preview, then the generic info tab.
         if matches!(record.kind, DeviceKind::Camera) {
             tabs.push(Self::Camera);
+        }
+        if matches!(record.kind, DeviceKind::Console) {
+            tabs.push(Self::Console);
+            tabs.push(Self::ConsoleHardware);
+            tabs.push(Self::Device);
+            return tabs;
         }
         // A G-series mouse has no ReprogControls, but the OS hook still remaps
         // its middle/back/forward, so it gets the panel too. The model draws
@@ -217,6 +228,8 @@ impl DetailTab {
             | Self::Camera
             | Self::Light
             | Self::Audio
+            | Self::Console
+            | Self::ConsoleHardware
             | Self::Device => false,
         }
     }
@@ -230,6 +243,8 @@ impl DetailTab {
             Self::Lighting | Self::Light => tr!("device.lighting"),
             Self::Camera => tr!("camera.camera"),
             Self::Audio => tr!("device.audio"),
+            Self::Console => "Console Studio".into(),
+            Self::ConsoleHardware => "Hardware & Bridges".into(),
             Self::Device => tr!("device.device"),
         }
     }
@@ -253,6 +268,8 @@ pub struct AppView {
     camera_lens: Entity<CameraPanelPart>,
     light_panel: Entity<LightPanel>,
     audio_panel: Entity<AudioPanel>,
+    console_panel: Entity<ConsolePanel>,
+    console_hardware_panel: Entity<ConsoleHardwarePanel>,
     profile_icons: ProfileIconCache,
     app_catalog: Entity<AppCatalogPicker>,
     /// Redraw the profile picker after discovery, filtering, or expansion changes.
@@ -340,6 +357,8 @@ impl AppView {
         let camera_lens = cx.new(|cx| CameraPanelPart::lens(camera_controls.clone(), cx));
         let light_panel = cx.new(LightPanel::new);
         let audio_panel = cx.new(AudioPanel::new);
+        let console_panel = cx.new(|cx| ConsolePanel::new(window, cx));
+        let console_hardware_panel = cx.new(|cx| ConsoleHardwarePanel::new(console_panel.clone(), cx));
         let profile_icons = ProfileIconCache::default();
         let app_catalog = cx.new(|cx| AppCatalogPicker::new(profile_icons.clone(), window, cx));
         let app_catalog_obs = cx.observe(&app_catalog, |_, _, cx| cx.notify());
@@ -366,6 +385,8 @@ impl AppView {
             camera_lens,
             light_panel,
             audio_panel,
+            console_panel,
+            console_hardware_panel,
             profile_icons,
             app_catalog,
             _app_catalog_obs: app_catalog_obs,
@@ -788,6 +809,8 @@ impl AppView {
                         camera_lens: &self.camera_lens,
                         light_panel: &self.light_panel,
                         audio_panel: &self.audio_panel,
+                        console_panel: &self.console_panel,
+                        console_hardware_panel: &self.console_hardware_panel,
                     },
                     &self.profile_icons,
                     &self.app_catalog,

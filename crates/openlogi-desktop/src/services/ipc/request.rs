@@ -1051,6 +1051,182 @@ impl Request for StopFlowPairing {
     fn deliver(self, _: Result<Self::Answer, Unavailable>, _: &UpdateSender) {}
 }
 
+/// Pin a creative console to `profile_id`, or `None` to follow foreground apps.
+pub struct ConsolePinProfile {
+    pub serial: String,
+    pub profile_id: Option<String>,
+}
+
+impl Request for ConsolePinProfile {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_pin_profile(context::current(), self.serial.clone(), self.profile_id.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_pin_profile");
+        }
+    }
+}
+
+/// Switch the active workspace index on a creative console.
+pub struct ConsoleSetWorkspace {
+    pub serial: String,
+    pub workspace: usize,
+}
+
+impl Request for ConsoleSetWorkspace {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_set_workspace(context::current(), self.serial.clone(), self.workspace)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_set_workspace");
+        }
+    }
+}
+
+/// Toggle live OS key injection on a creative console.
+pub struct ConsoleSetKeysLive {
+    pub serial: String,
+    pub live: bool,
+}
+
+impl Request for ConsoleSetKeysLive {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_set_keys_live(context::current(), self.serial.clone(), self.live)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_set_keys_live");
+        }
+    }
+}
+
+/// Set creative console display brightness (`0..=100`).
+pub struct ConsoleSetBrightness {
+    pub serial: String,
+    pub percent: u8,
+}
+
+impl Request for ConsoleSetBrightness {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_set_brightness(context::current(), self.serial.clone(), self.percent)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_set_brightness");
+        }
+    }
+}
+
+/// Trigger a haptic waveform byte on a creative console.
+pub struct ConsoleTriggerHaptic {
+    pub serial: String,
+    pub waveform: u8,
+}
+
+impl Request for ConsoleTriggerHaptic {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_trigger_haptic(context::current(), self.serial.clone(), self.waveform)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_trigger_haptic");
+        }
+    }
+}
+
+/// Invoke a localhost TCP app bridge operation.
+pub struct ConsoleInvokeBridge {
+    pub app: String,
+    pub op: String,
+    pub args_json: String,
+}
+
+impl Request for ConsoleInvokeBridge {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_invoke_bridge(
+                context::current(),
+                self.app.clone(),
+                self.op.clone(),
+                self.args_json.clone(),
+            )
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_invoke_bridge");
+        }
+    }
+}
+
+/// Reload console profiles from disk and redraw connected hardware.
+pub struct ConsoleReloadProfiles;
+
+impl Request for ConsoleReloadProfiles {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client.console_reload_profiles(context::current()).await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_reload_profiles");
+        }
+    }
+}
+
+/// Import a `.lp5` profile archive into the OpenLogi console store.
+pub struct ConsoleImportLp5 {
+    pub path: String,
+}
+
+impl Request for ConsoleImportLp5 {
+    type Answer = Result<String, String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_import_lp5(context::current(), self.path.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_import_lp5");
+        }
+    }
+}
+
 /// Remove one pairing from its receiver, answered as
 /// [`GuiUpdate::DeviceUnpaired`] so local state changes only once the
 /// receiver has let the pairing go.
@@ -1178,6 +1354,14 @@ commands! {
     ConfirmFlowPairing,
     CancelFlowPairing,
     StopFlowPairing,
+    ConsolePinProfile,
+    ConsoleSetWorkspace,
+    ConsoleSetKeysLive,
+    ConsoleSetBrightness,
+    ConsoleTriggerHaptic,
+    ConsoleInvokeBridge,
+    ConsoleReloadProfiles,
+    ConsoleImportLp5,
     #[cfg(all(target_os = "macos", debug_assertions))]
     PollEventMonitor,
 }

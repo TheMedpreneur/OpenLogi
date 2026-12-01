@@ -264,6 +264,20 @@ pub enum Action {
     EasySwitchChannel2,
     /// Move the device to its third Easy-Switch channel.
     EasySwitchChannel3,
+    /// Switch the attached creative console to a named workspace (or `"next"`,
+    /// `"prev"`, `"home"`). Appended to preserve bincode/config variant indices.
+    ConsoleWorkspace(String),
+    /// Switch the attached creative console to a named profile (or `"auto"`).
+    ConsoleProfile(String),
+    /// Invoke a localhost TCP app bridge command (e.g. Blender, Unreal, Prismfield).
+    BridgeCommand {
+        /// Target bridge app name (e.g. `"blender"`, `"unrealeditor"`, `"prismfield"`).
+        app: String,
+        /// Operation name (e.g. `"focus_prismfield"`, `"toggle"`, `"adjust"`).
+        op: String,
+        /// JSON-encoded arguments payload (`"{}"` when empty).
+        args_json: String,
+    },
 }
 
 /// Which of a held chord's keys stay down for the lifetime of the press.
@@ -423,6 +437,9 @@ macro_rules! derive_action_core {
                         None => format!("Tap {}", combo.rendered_key()),
                     },
                     Action::HoldModifier(mods) => format!("Hold {}", mods.rendered_label()),
+                    Action::ConsoleWorkspace(ws) => format!("Console Workspace: {ws}"),
+                    Action::ConsoleProfile(name) => format!("Console Profile: {name}"),
+                    Action::BridgeCommand { app, op, .. } => format!("{app}: {op}"),
                 }
             }
 
@@ -444,7 +461,10 @@ macro_rules! derive_action_core {
                     | Action::OpenApplication(_)
                     | Action::HoldShortcut(_)
                     | Action::TapKeyHoldingModifiers(_)
-                    | Action::HoldModifier(_) => None,
+                    | Action::HoldModifier(_)
+                    | Action::ConsoleWorkspace(_)
+                    | Action::ConsoleProfile(_)
+                    | Action::BridgeCommand { .. } => None,
                 }
             }
 
@@ -477,7 +497,10 @@ macro_rules! derive_action_core {
                     | Action::TapKeyHoldingModifiers(_)
                     | Action::HoldModifier(_) => Category::Editing,
                     Action::SetDpiPreset(_) => Category::Dpi,
-                    Action::OpenApplication(_) => Category::System,
+                    Action::OpenApplication(_)
+                    | Action::ConsoleWorkspace(_)
+                    | Action::ConsoleProfile(_)
+                    | Action::BridgeCommand { .. } => Category::System,
                 }
             }
 

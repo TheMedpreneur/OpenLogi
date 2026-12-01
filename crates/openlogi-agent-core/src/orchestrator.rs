@@ -2210,6 +2210,20 @@ impl Orchestrator {
         })
     }
 
+    /// First online device exposing HID++ haptic feedback (`0x19b0`, e.g. MX Master 4),
+    /// used by the unified console/ambient haptic alert bus.
+    #[must_use]
+    pub fn first_haptic_mouse_route(&self) -> Option<DeviceRoute> {
+        self.devices.iter().find_map(|device| {
+            (device.online
+                && device
+                    .capabilities
+                    .is_some_and(|capabilities| capabilities.haptic_feedback))
+            .then(|| device.route.clone())
+            .flatten()
+        })
+    }
+
     /// Where enumeration stands, for the IPC `status` poll.
     #[must_use]
     pub fn inventory_health(&self) -> InventoryHealth {

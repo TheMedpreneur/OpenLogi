@@ -73,6 +73,7 @@ impl AppState {
         // Merge only completed enumerations. A scanning agent serves an empty
         // pre-enumeration list, which must not burn the GUI's miss grace or
         // replace the last known device set.
+        let consoles = self.set_consoles(snapshot.consoles.clone());
         let mut inventory = if inventory_ready {
             self.refresh_inventories(&snapshot.inventory, &snapshot.standalone, resolver, cameras)
         } else {
@@ -101,7 +102,8 @@ impl AppState {
                 .and(camera)
                 .and(foreground)
                 .and(lights)
-                .and(flow),
+                .and(flow)
+                .and(consoles),
         }
     }
 

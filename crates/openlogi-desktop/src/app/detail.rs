@@ -27,6 +27,7 @@ use super::{AppView, DetailTab};
 use crate::app::menu::open_config_folder;
 use crate::features::action_ring::ActionRingPanel;
 use crate::features::audio::{AUDIO_ICON, AudioPanel};
+use crate::features::console::{ConsoleHardwarePanel, ConsolePanel};
 use crate::features::camera::controls::{CameraControlsPanel, CameraPanelPart};
 use crate::features::camera::preview::{CameraPreview, PREVIEW_W};
 use crate::features::keyboard::disable_keys::DisableKeysPanel;
@@ -118,6 +119,8 @@ pub(super) struct DetailPanels<'a> {
     pub camera_lens: &'a gpui::Entity<CameraPanelPart>,
     pub light_panel: &'a gpui::Entity<LightPanel>,
     pub audio_panel: &'a gpui::Entity<AudioPanel>,
+    pub console_panel: &'a gpui::Entity<ConsolePanel>,
+    pub console_hardware_panel: &'a gpui::Entity<ConsoleHardwarePanel>,
 }
 
 /// The device-detail workspace below the identity bar: stable navigation rail
@@ -163,6 +166,13 @@ pub(super) fn detail_content(
         .into_any_element(),
         DetailTab::Light => light_tab(panels.light_panel, cx).into_any_element(),
         DetailTab::Audio => audio_tab(panels.audio_panel).into_any_element(),
+        DetailTab::Console => panels.console_panel.clone().into_any_element(),
+        DetailTab::ConsoleHardware => tab_body(
+            DetailTab::ConsoleHardware,
+            ContentWidth::Large,
+            panels.console_hardware_panel.clone(),
+        )
+        .into_any_element(),
         DetailTab::Device => device_tab(panels.disable_keys_panel, cx).into_any_element(),
     };
     let navigation = detail_navigation(tabs, active, cx);
@@ -272,12 +282,13 @@ fn detail_navigation(
 fn detail_tab_icon(tab: DetailTab) -> &'static str {
     match tab {
         DetailTab::Buttons => "action-icons/mouse-pointer-click.svg",
-        DetailTab::ActionsRing => "action-icons/layout-grid.svg",
+        DetailTab::ActionsRing | DetailTab::Console => "action-icons/layout-grid.svg",
         DetailTab::Keys => "action-icons/keyboard.svg",
         DetailTab::Pointer => "action-icons/gauge.svg",
         DetailTab::Lighting | DetailTab::Light => "action-icons/palette.svg",
         DetailTab::Camera => "action-icons/camera.svg",
         DetailTab::Audio => AUDIO_ICON,
+        DetailTab::ConsoleHardware => "action-icons/usb.svg",
         DetailTab::Device => "action-icons/settings.svg",
     }
 }

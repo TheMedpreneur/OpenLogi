@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use openlogi_agent_core::action_ring::{ActionRingActivation, ActionRingManager};
 use openlogi_agent_core::backlight_overlay::BacklightOverlayManager;
+use openlogi_agent_core::console::ConsoleController;
 use openlogi_agent_core::event_monitor::SharedEventMonitor;
 use openlogi_agent_core::observable::ObservableState;
 use openlogi_agent_core::orchestrator::{self, Orchestrator, SharedHandles};
@@ -63,6 +64,7 @@ pub struct AgentServer {
     pub dispatcher: ActionDispatcher,
     pub ring_haptics: RingHapticPlayer,
     pub backlight_overlay: BacklightOverlayManager,
+    pub console: ConsoleController,
     /// Forwards each connection's [`ClientKind`] declaration to the
     /// dormancy gate.
     pub demand: tokio::sync::mpsc::UnboundedSender<ClientKind>,
@@ -87,6 +89,46 @@ impl AgentServer {
     ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<ClientKind>) {
         let ring_haptics = RingHapticPlayer::spawn(shared.clone());
         let (demand, declarations) = tokio::sync::mpsc::unbounded_channel();
+        let initial_console_cfg = ConfigFile::load_or_default()
+            .map(|(c, _)| c.console)
+            .unwrap_or_default();
+        let console = ConsoleController::new(initial_console_cfg, Arc::clone(&observable));
+        console.spawn_hardware_loop(dispatcher.clone());
+
+        // Phase 2+3: foreground-app fan-out + ambient Prismfield haptic alert bus.
+        let fg_console = console.clone();
+        let fg_obs = Arc::clone(&observable);
+        tokio::spawn(async move {
+            let mut generation = 0u64;
+            loop {
+                let obs = fg_obs.observe(generation).await;
+                generation = obs.generation;
+                fg_console.on_foreground_change(obs.snapshot.foreground.current.as_ref());
+            }
+        });
+        let alert_console = console.clone();
+        let alert_orch = Arc::clone(&orchestrator);
+        let alert_haptics = ring_haptics.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                ticker.tick().await;
+                if let Some(fanout) = alert_console.poll_ambient_alerts(Instant::now()) {
+                    let _ = alert_console.trigger_haptic(fanout.console_waveform);
+                    if fanout.pulse_mouse {
+                        let haptic_route = alert_orch.lock().await.first_haptic_mouse_route();
+                        if let Some(route) = haptic_route {
+                            alert_haptics.play(
+                                Some(route),
+                                HapticWaveform::DampStateChange,
+                                "console-alert",
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
         (
             Self {
                 orchestrator,
@@ -98,6 +140,7 @@ impl AgentServer {
                 dispatcher,
                 ring_haptics,
                 backlight_overlay,
+                console,
                 demand,
             },
             declarations,
@@ -598,6 +641,69 @@ impl Agent for AgentServer {
         session_id: u64,
     ) -> Result<(), ActionRingCommandError> {
         self.action_ring.unhover(session_id)
+    }
+
+    async fn console_pin_profile(
+        self,
+        _: Context,
+        _serial: String,
+        profile_id: Option<String>,
+    ) -> Result<(), String> {
+        self.console.pin_profile(profile_id)
+    }
+
+    async fn console_set_workspace(
+        self,
+        _: Context,
+        _serial: String,
+        workspace: usize,
+    ) -> Result<(), String> {
+        self.console.set_workspace(workspace)
+    }
+
+    async fn console_set_keys_live(
+        self,
+        _: Context,
+        _serial: String,
+        live: bool,
+    ) -> Result<(), String> {
+        self.console.set_keys_live(live)
+    }
+
+    async fn console_set_brightness(
+        self,
+        _: Context,
+        _serial: String,
+        percent: u8,
+    ) -> Result<(), String> {
+        self.console.set_brightness(percent)
+    }
+
+    async fn console_trigger_haptic(
+        self,
+        _: Context,
+        _serial: String,
+        waveform: u8,
+    ) -> Result<(), String> {
+        self.console.trigger_haptic(waveform)
+    }
+
+    async fn console_import_lp5(self, _: Context, path: String) -> Result<String, String> {
+        self.console.import_lp5(std::path::Path::new(&path))
+    }
+
+    async fn console_invoke_bridge(
+        self,
+        _: Context,
+        app: String,
+        op: String,
+        args_json: String,
+    ) -> Result<(), String> {
+        self.console.invoke_bridge(&app, &op, &args_json)
+    }
+
+    async fn console_reload_profiles(self, _: Context) -> Result<(), String> {
+        self.console.reload_profiles()
     }
 }
 

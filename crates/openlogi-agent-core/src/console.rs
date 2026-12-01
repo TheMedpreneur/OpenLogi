@@ -1,0 +1,1170 @@
+//! Unified creative console runtime, cross-device action routing, and haptic alert bus.
+//!
+//! Bridges `openlogi-console` (Loupedeck CT/Live, Razer Stream Controller, future MX Creative
+//! Console) into `openlogi-agent-core` so one resident daemon owns:
+//! - Foreground-app profile switching (driven by `watchers/foreground_app.rs`).
+//! - Cross-device action translation into `openlogi-core::binding::Action` (executed by
+//!   `openlogi-inject` / HID++ hardware dispatcher).
+//! - Localhost TCP app bridges (Blender `:47710`, Unreal `:47711`, Prismfield `:47712`)
+//!   with rising-edge haptic fan-out to both the console and haptic-capable OpenLogi mice.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use openlogi_console::bridge::{AlertBuzzer, BridgeClient, BridgeEndpoint, load_or_create_token};
+use openlogi_console::commands::VibratePattern;
+use openlogi_console::discovery::ConsoleModel;
+use openlogi_console::models::descriptor_for;
+use openlogi_console::profile::{ConsoleProfile, ConsoleStep, ConsoleStore, normalize_app};
+use openlogi_core::app::ForegroundApp;
+use openlogi_core::binding::Action;
+use openlogi_core::config::ConsoleConfig;
+use openlogi_core::device::ConsoleCapabilities;
+use openlogi_ipc::{ConsoleBridgeSnapshot, ConsoleInputEvent, ObservedConsole};
+use tracing::{debug, info, warn};
+
+use crate::observable::ObservableState;
+
+/// Haptic pulse request emitted when an ambient bridge alert counter rises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HapticFanout {
+    /// Waveform byte for the Loupedeck CT (`SetVibration`).
+    pub console_waveform: u8,
+    /// When `true`, also pulse haptic-capable OpenLogi mice (e.g. MX Master 4 `0x19b0`).
+    pub pulse_mouse: bool,
+}
+
+/// Outbound live hardware commands sent from IPC/UI to the serial worker.
+enum HwCommand {
+    SetBrightness(u8),
+    SetVibration(VibratePattern),
+    Redraw,
+}
+
+struct ConsoleInner {
+    config: ConsoleConfig,
+    store: ConsoleStore,
+    profiles: Vec<ConsoleProfile>,
+    active_profile_idx: Option<usize>,
+    pinned_profile_id: Option<String>,
+    workspace: usize,
+    keys_live: bool,
+    brightness: u8,
+    connected_serial: Option<String>,
+    connected_model: ConsoleModel,
+    last_input: Option<ConsoleInputEvent>,
+    input_seq: u64,
+    last_action: String,
+    bridges: BTreeMap<String, BridgeClient>,
+    alert_buzzer: AlertBuzzer,
+    prismfield_needs_you: u64,
+    first_prismfield_poll: bool,
+    hw_tx: Option<mpsc::Sender<HwCommand>>,
+}
+
+/// Thread-safe handle owned by the agent server and orchestrator.
+#[derive(Clone)]
+pub struct ConsoleController {
+    inner: Arc<Mutex<ConsoleInner>>,
+    observable: Arc<ObservableState>,
+}
+
+impl ConsoleController {
+    /// Construct a new controller, auto-migrating legacy CT Studio profiles if present.
+    #[must_use]
+    pub fn new(config: ConsoleConfig, observable: Arc<ObservableState>) -> Self {
+        let store_root = resolve_profiles_dir(&config);
+        let store = ConsoleStore::new(store_root);
+
+        if let Some(legacy_dir) = legacy_ct_studio_profiles_dir() {
+            match store.migrate_from_ct_studio(&legacy_dir) {
+                Ok(n) if n > 0 => info!(count = n, "migrated legacy CT Studio profiles"),
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "could not migrate legacy CT Studio profiles"),
+            }
+        }
+
+        let profiles = store.list();
+        let token = load_or_create_token().unwrap_or_default();
+        let mut bridges = BTreeMap::new();
+        for (app, ep) in &config.bridges {
+            bridges.insert(
+                app.clone(),
+                BridgeClient::new(
+                    BridgeEndpoint {
+                        app: app.clone(),
+                        port: ep.port,
+                        ambient: ep.ambient,
+                    },
+                    token.clone(),
+                ),
+            );
+        }
+
+        let brightness = config.brightness;
+        let default_idx = profiles
+            .iter()
+            .position(|p| p.id == "studio")
+            .or_else(|| (!profiles.is_empty()).then_some(0));
+        let default_ws = default_idx
+            .and_then(|i| profiles.get(i))
+            .map_or(0, |p| p.home_workspace);
+        let inner = ConsoleInner {
+            config,
+            store,
+            profiles,
+            active_profile_idx: default_idx,
+            pinned_profile_id: None,
+            workspace: default_ws,
+            keys_live: true,
+            brightness,
+            connected_serial: None,
+            connected_model: ConsoleModel::LoupedeckCt,
+            last_input: None,
+            input_seq: 0,
+            last_action: String::new(),
+            bridges,
+            alert_buzzer: AlertBuzzer::new(Duration::from_secs(5)),
+            prismfield_needs_you: 0,
+            first_prismfield_poll: true,
+            hw_tx: None,
+        };
+        let controller = Self {
+            inner: Arc::new(Mutex::new(inner)),
+            observable,
+        };
+        controller.publish_snapshot();
+        controller
+    }
+
+    /// Apply an updated `[console]` config section after `config.toml` reload.
+    pub fn apply_config(&self, config: ConsoleConfig) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.brightness = config.brightness;
+            guard.config = config;
+        }
+        self.publish_snapshot();
+    }
+
+    /// React to a native foreground-app change from `watchers/foreground_app.rs`.
+    pub fn on_foreground_change(&self, app: Option<&ForegroundApp>) {
+        let Some(app) = app else {
+            return;
+        };
+        let norm_id = normalize_app(&app.id);
+        let norm_name = normalize_app(&app.display_name);
+        let changed = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if guard.pinned_profile_id.is_some() {
+                return;
+            }
+            let matched = guard.profiles.iter().position(|p| {
+                p.apps
+                    .iter()
+                    .any(|a| a == &norm_id || a == &norm_name || norm_id.contains(a.as_str()))
+            });
+            if let Some(idx) = matched
+                && guard.active_profile_idx != Some(idx)
+            {
+                guard.active_profile_idx = Some(idx);
+                guard.workspace = guard.profiles[idx].home_workspace;
+                if let Some(ref tx) = guard.hw_tx {
+                    let _ = tx.send(HwCommand::Redraw);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.publish_snapshot();
+        }
+    }
+
+    /// Pin the console to `profile_id`, or `None` to follow foreground applications.
+    pub fn pin_profile(&self, profile_id: Option<String>) -> Result<(), String> {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "console lock poisoned".to_string())?;
+            if let Some(ref id) = profile_id {
+                let idx = guard
+                    .profiles
+                    .iter()
+                    .position(|p| p.id == *id || p.name.eq_ignore_ascii_case(id))
+                    .ok_or_else(|| format!("console profile '{id}' not found"))?;
+                guard.active_profile_idx = Some(idx);
+                guard.workspace = guard.profiles[idx].home_workspace;
+                guard.pinned_profile_id = Some(guard.profiles[idx].id.clone());
+                if let Some(ref tx) = guard.hw_tx {
+                    let _ = tx.send(HwCommand::Redraw);
+                }
+            } else {
+                guard.pinned_profile_id = None;
+            }
+        }
+        self.publish_snapshot();
+        Ok(())
+    }
+
+    /// Switch the active workspace index on the active profile.
+    pub fn set_workspace(&self, workspace: usize) -> Result<(), String> {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "console lock poisoned".to_string())?;
+            guard.workspace = workspace;
+            if let Some(ref tx) = guard.hw_tx {
+                let _ = tx.send(HwCommand::Redraw);
+            }
+        }
+        self.publish_snapshot();
+        Ok(())
+    }
+
+    /// Switch workspace by symbolic target (`"next"`, `"prev"`, `"home"`, or workspace name).
+    pub fn switch_workspace_target(&self, target: &str) -> Result<(), String> {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "console lock poisoned".to_string())?;
+            let Some(idx) = guard.active_profile_idx else {
+                return Err("no active console profile".into());
+            };
+            let ws_count = guard.profiles[idx].workspaces.len().max(1);
+            let home = guard.profiles[idx].home_workspace.min(ws_count - 1);
+            match target.trim().to_ascii_lowercase().as_str() {
+                "next" => guard.workspace = (guard.workspace + 1) % ws_count,
+                "prev" | "previous" => {
+                    guard.workspace = (guard.workspace + ws_count - 1) % ws_count;
+                }
+                "home" => guard.workspace = home,
+                named => {
+                    if let Some(found) = guard.profiles[idx]
+                        .workspaces
+                        .iter()
+                        .position(|w| w.name.eq_ignore_ascii_case(named))
+                    {
+                        guard.workspace = found;
+                    } else {
+                        return Err(format!("workspace '{target}' not found"));
+                    }
+                }
+            }
+        }
+        self.publish_snapshot();
+        Ok(())
+    }
+
+    /// Toggle whether console presses inject live OS actions or report-only for editing.
+    pub fn set_keys_live(&self, live: bool) -> Result<(), String> {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "console lock poisoned".to_string())?;
+            guard.keys_live = live;
+        }
+        self.publish_snapshot();
+        Ok(())
+    }
+
+    /// Set console backlight brightness (`0..=100`).
+    pub fn set_brightness(&self, percent: u8) -> Result<(), String> {
+        let clamped = percent.min(100);
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "console lock poisoned".to_string())?;
+            guard.brightness = clamped;
+            if let Some(ref tx) = guard.hw_tx {
+                let _ = tx.send(HwCommand::SetBrightness(clamped));
+            }
+        }
+        self.publish_snapshot();
+        Ok(())
+    }
+
+    /// Trigger a haptic pattern on the console (and log when no hardware is connected).
+    pub fn trigger_haptic(&self, waveform: u8) -> Result<(), String> {
+        let pattern = VibratePattern::from_byte(waveform);
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "console lock poisoned".to_string())?;
+        if !guard.config.haptics {
+            return Ok(());
+        }
+        if let Some(ref tx) = guard.hw_tx {
+            let _ = tx.send(HwCommand::SetVibration(pattern));
+        }
+        debug!(?pattern, connected = guard.connected_serial.is_some(), "console haptic requested");
+        Ok(())
+    }
+
+    /// Import a `.lp5` archive into the unified OpenLogi console profile store.
+    pub fn import_lp5(&self, path: &Path) -> Result<String, String> {
+        let id = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "console lock poisoned".to_string())?;
+            let profile = guard
+                .store
+                .import_lp5(path)
+                .map_err(|e| format!("import .lp5 failed: {e}"))?;
+            let id = profile.id.clone();
+            guard.profiles = guard.store.list();
+            if let Some(ref tx) = guard.hw_tx {
+                let _ = tx.send(HwCommand::Redraw);
+            }
+            id
+        };
+        self.publish_snapshot();
+        Ok(id)
+    }
+
+    /// Reload all console profiles from disk and immediately redraw connected hardware.
+    pub fn reload_profiles(&self) -> Result<(), String> {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "console lock poisoned".to_string())?;
+            let prev_id = guard
+                .active_profile_idx
+                .and_then(|i| guard.profiles.get(i))
+                .map(|p| p.id.clone());
+            guard.profiles = guard.store.list();
+            let next_idx = prev_id
+                .as_deref()
+                .and_then(|id| guard.profiles.iter().position(|p| p.id == id))
+                .or_else(|| guard.profiles.iter().position(|p| p.id == "studio"))
+                .or_else(|| (!guard.profiles.is_empty()).then_some(0));
+            guard.active_profile_idx = next_idx;
+            if let Some(idx) = next_idx {
+                let ws_count = guard.profiles[idx].workspaces.len().max(1);
+                if guard.workspace >= ws_count {
+                    guard.workspace = guard.profiles[idx].home_workspace.min(ws_count - 1);
+                }
+            } else {
+                guard.workspace = 0;
+            }
+            if let Some(ref tx) = guard.hw_tx {
+                let _ = tx.send(HwCommand::Redraw);
+            }
+        }
+        self.publish_snapshot();
+        Ok(())
+    }
+
+    /// Send an operation to a configured localhost TCP bridge (`blender`, `unrealeditor`, `prismfield`).
+    pub fn invoke_bridge(&self, app: &str, op: &str, args_json: &str) -> Result<(), String> {
+        let args: serde_json::Value = if args_json.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(args_json).map_err(|e| format!("invalid bridge args JSON: {e}"))?
+        };
+        let norm = normalize_app(app);
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "console lock poisoned".to_string())?;
+            let client = guard
+                .bridges
+                .get_mut(&norm)
+                .ok_or_else(|| format!("no bridge configured for '{norm}'"))?;
+            if !client.is_connected() {
+                client
+                    .connect()
+                    .map_err(|e| format!("bridge '{norm}' unavailable: {e}"))?;
+            }
+            client
+                .send_op(op, &args)
+                .map_err(|e| format!("bridge '{norm}' send failed: {e}"))?;
+            guard.last_action = format!("{norm}: {op}");
+        }
+        self.publish_snapshot();
+        Ok(())
+    }
+
+    /// Poll ambient bridges (such as Prismfield `:47712`) and emit a unified haptic fan-out
+    /// pulse when `needs_you` increases past the cooldown window.
+    #[must_use]
+    pub fn poll_ambient_alerts(&self, now: Instant) -> Option<HapticFanout> {
+        let (fanout, changed) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return None;
+            };
+            let mut any_changed = false;
+            if let Some(pf) = guard.bridges.get_mut("prismfield") {
+                if !pf.is_connected() {
+                    let _ = pf.connect();
+                }
+                if pf.poll_state() {
+                    any_changed = true;
+                }
+            }
+            let count = guard
+                .bridges
+                .get("prismfield")
+                .and_then(|pf| pf.get_u64("needs_you"))
+                .unwrap_or(0);
+            let is_snapshot = guard.first_prismfield_poll;
+            guard.first_prismfield_poll = false;
+            if count != guard.prismfield_needs_you {
+                guard.prismfield_needs_you = count;
+                any_changed = true;
+            }
+            let should_buzz = guard.alert_buzzer.observe(count, is_snapshot, now);
+            let fanout = if should_buzz && guard.config.haptics {
+                Some(HapticFanout {
+                    console_waveform: VibratePattern::Short as u8,
+                    pulse_mouse: guard.config.haptic_fanout_to_mouse,
+                })
+            } else {
+                None
+            };
+            (fanout, any_changed)
+        };
+        if changed {
+            self.publish_snapshot();
+        }
+        fanout
+    }
+
+    /// Translate a cross-device [`ConsoleStep`] into a native OpenLogi [`Action`] when applicable.
+    #[must_use]
+    pub fn step_to_openlogi_action(step: &ConsoleStep) -> Option<Action> {
+        match step {
+            ConsoleStep::Key {
+                ctrl,
+                alt,
+                shift,
+                meta,
+                label,
+                ..
+            } => parse_console_key_combo(*ctrl, *alt, *shift, *meta, label)
+                .map(Action::CustomShortcut),
+            ConsoleStep::Text { text } => Some(Action::TypeText(text.clone())),
+            ConsoleStep::Scroll { notches } if *notches < 0 => Some(Action::ScrollUp),
+            ConsoleStep::Scroll { notches } if *notches > 0 => Some(Action::ScrollDown),
+            ConsoleStep::Workspace { target } => Some(Action::ConsoleWorkspace(target.clone())),
+            ConsoleStep::Profile { name } => Some(Action::ConsoleProfile(name.clone())),
+            ConsoleStep::Bridge { app, op, args, .. } => Some(Action::BridgeCommand {
+                app: app.clone(),
+                op: op.clone(),
+                args_json: args.to_string(),
+            }),
+            ConsoleStep::OpenLogi { action, param } => match action.as_str() {
+                "cycle_dpi" => Some(Action::CycleDpiPresets),
+                "set_dpi_preset" => param
+                    .as_deref()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .map(Action::SetDpiPreset),
+                "toggle_smartshift" => Some(Action::ToggleSmartShift),
+                "show_actions_ring" => Some(Action::ShowActionsRing),
+                "easy_switch_1" => Some(Action::EasySwitchChannel1),
+                "easy_switch_2" => Some(Action::EasySwitchChannel2),
+                "easy_switch_3" => Some(Action::EasySwitchChannel3),
+                "play_pause" => Some(Action::PlayPause),
+                "mute" => Some(Action::MuteVolume),
+                "volume_up" => Some(Action::VolumeUp),
+                "volume_down" => Some(Action::VolumeDown),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Record a simulated or physical console input event (used for press-to-select in GPUI).
+    pub fn record_input(&self, input: ConsoleInputEvent) {
+        {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            guard.input_seq = guard.input_seq.saturating_add(1);
+            guard.last_input = Some(input);
+        }
+        self.publish_snapshot();
+    }
+
+    /// Spawn the background USB CDC serial discovery + event loop for attached Loupedeck/Razer
+    /// consoles. Runs quietly with backoff when no hardware is plugged in, and updates
+    /// [`ObservedConsole`] + dispatches mapped [`Action`]s as soon as a device connects.
+    pub fn spawn_hardware_loop(&self, dispatcher: crate::runtime::ActionDispatcher) {
+        let (hw_tx, hw_rx) = mpsc::channel::<HwCommand>();
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.hw_tx = Some(hw_tx);
+        }
+        let controller = self.clone();
+        std::thread::Builder::new()
+            .name("openlogi-console-hw".into())
+            .spawn(move || {
+                use openlogi_console::commands::Command;
+                use openlogi_console::device::{Device, DeviceError, Recv};
+                use openlogi_console::serial::{SerialConnection, find_devices};
+
+                loop {
+                    let enabled = controller
+                        .inner
+                        .lock()
+                        .map(|g| g.config.enabled)
+                        .unwrap_or(false);
+                    if !enabled {
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                    let Some(found) = find_devices().into_iter().next() else {
+                        controller.set_hardware_connected(None, ConsoleModel::LoupedeckCt);
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    };
+                    let conn = SerialConnection::open(&found.port_name)
+                        .or_else(|_| SerialConnection::open_direct(&found.port_name));
+                    let Ok(conn) = conn else {
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    };
+                    let mut dev = Device::new(conn);
+                    let _ = dev.send(Command::GetVersion);
+                    let serial = found
+                        .serial_number
+                        .unwrap_or_else(|| found.port_name.clone());
+                    info!(model = found.model.display_name(), %serial, "console connected");
+                    controller.set_hardware_connected(Some(serial), found.model);
+                    controller.draw_active_workspace(&mut dev);
+
+                    loop {
+                        while let Ok(cmd) = hw_rx.try_recv() {
+                            let res = match cmd {
+                                HwCommand::SetBrightness(pct) => {
+                                    let level = map_ct_brightness(pct);
+                                    dev.send(Command::SetBrightness(level))
+                                }
+                                HwCommand::SetVibration(pat) => {
+                                    dev.send(Command::SetVibration(pat))
+                                }
+                                HwCommand::Redraw => {
+                                    controller.draw_active_workspace(&mut dev);
+                                    Ok(0)
+                                }
+                            };
+                            if let Err(e) = res {
+                                warn!(error = %e, "console outbound command failed");
+                            }
+                        }
+                        match dev.recv() {
+                            Ok(Recv::Event(ev)) => {
+                                controller.handle_device_event(&ev, &dispatcher);
+                            }
+                            Ok(Recv::Ack { .. }) => {}
+                            Err(DeviceError::Io(ref e))
+                                if e.kind() == std::io::ErrorKind::WouldBlock =>
+                            {
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                            Err(
+                                DeviceError::EventParse(_)
+                                | DeviceError::Decode(_)
+                                | DeviceError::UnknownTransaction(_),
+                            ) => {
+                                // Ignore non-fatal status/keepalive frames (e.g. 0x73).
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "console serial link dropped; reconnecting");
+                                break;
+                            }
+                        }
+                    }
+                    controller.set_hardware_connected(None, ConsoleModel::LoupedeckCt);
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            })
+            .ok();
+    }
+
+    fn draw_active_workspace<C: openlogi_console::transport::Connection>(
+        &self,
+        dev: &mut openlogi_console::device::Device<C>,
+    ) {
+        use openlogi_console::commands::Command;
+        use openlogi_console::display::DisplayQuad;
+        use openlogi_console::models::PixelEndian;
+        use openlogi_console::render::{render_png_to_rgb565, solid_rgb565};
+
+        let snapshot = {
+            let Ok(guard) = self.inner.lock() else {
+                return;
+            };
+            let Some(idx) = guard.active_profile_idx else {
+                return;
+            };
+            let Some(profile) = guard.profiles.get(idx).cloned() else {
+                return;
+            };
+            (
+                guard.store.clone(),
+                profile,
+                guard.workspace,
+                guard.brightness,
+            )
+        };
+        let (store, profile, ws_idx, brightness) = snapshot;
+        let ws = profile
+            .workspaces
+            .get(ws_idx)
+            .cloned()
+            .unwrap_or_default();
+
+        // 12 central 80×80 LCD grid tiles (LE RGB565 on DisplayQuad::Main)
+        for cell in 0..12usize {
+            let x = u16::try_from(65 + (cell % 4) * 90).unwrap_or(65);
+            let y = u16::try_from(5 + (cell / 4) * 90).unwrap_or(5);
+            let pixels = ws
+                .cells
+                .get(cell)
+                .and_then(|c| c.face.as_deref())
+                .and_then(|f| store.read_face(&profile.id, f))
+                .and_then(|bytes| render_png_to_rgb565(&bytes, 80, 80, PixelEndian::Le).ok())
+                .unwrap_or_else(|| solid_rgb565(18, 22, 32, 80, 80, PixelEndian::Le));
+            let _ = dev.send(Command::DrawFramebuffer {
+                display: DisplayQuad::Main,
+                x,
+                y,
+                width: 80,
+                height: 80,
+                pixels,
+            });
+        }
+
+        // 6 side-strip knob tiles (60×90 LE RGB565 on DisplayQuad::Main)
+        for k in 0..6usize {
+            let x = if k < 3 { 0u16 } else { 420u16 };
+            let y = u16::try_from((k % 3) * 90).unwrap_or(0);
+            let pixels = ws
+                .knobs
+                .get(k)
+                .and_then(|d| d.face.as_deref())
+                .and_then(|f| store.read_face(&profile.id, f))
+                .and_then(|bytes| render_png_to_rgb565(&bytes, 60, 90, PixelEndian::Le).ok())
+                .unwrap_or_else(|| solid_rgb565(12, 15, 22, 60, 90, PixelEndian::Le));
+            let _ = dev.send(Command::DrawFramebuffer {
+                display: DisplayQuad::Main,
+                x,
+                y,
+                width: 60,
+                height: 90,
+                pixels,
+            });
+        }
+        let _ = dev.send(Command::RefreshDisplay {
+            display: DisplayQuad::Main,
+        });
+
+        // Circular touch wheel (240×240 BE RGB565 on DisplayQuad::Wheel)
+        let wheel_px = ws
+            .wheel
+            .face
+            .as_deref()
+            .and_then(|f| store.read_face(&profile.id, f))
+            .and_then(|bytes| render_png_to_rgb565(&bytes, 240, 240, PixelEndian::Be).ok())
+            .unwrap_or_else(|| solid_rgb565(16, 20, 30, 240, 240, PixelEndian::Be));
+        let _ = dev.send(Command::DrawFramebuffer {
+            display: DisplayQuad::Wheel,
+            x: 0,
+            y: 0,
+            width: 240,
+            height: 240,
+            pixels: wheel_px,
+        });
+        let _ = dev.send(Command::RefreshDisplay {
+            display: DisplayQuad::Wheel,
+        });
+
+        // Page button LEDs 0x07..=0x0E
+        let mut leds = Vec::with_capacity(8);
+        for i in 0..8u8 {
+            let (r, g, b) = if usize::from(i) == ws_idx {
+                (255, 255, 255)
+            } else if usize::from(i) < profile.workspaces.len() {
+                (0, 40, 140)
+            } else {
+                (0, 0, 0)
+            };
+            leds.push((0x07 + i, r, g, b));
+        }
+        let _ = dev.send(Command::SetColour { buttons: leds });
+        let _ = dev.send(Command::SetBrightness(map_ct_brightness(brightness)));
+    }
+
+    fn set_hardware_connected(&self, serial: Option<String>, model: ConsoleModel) {
+        let changed = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if guard.connected_serial == serial && guard.connected_model == model {
+                false
+            } else {
+                guard.connected_serial = serial;
+                guard.connected_model = model;
+                true
+            }
+        };
+        if changed {
+            self.publish_snapshot();
+        }
+    }
+
+    fn execute_steps(
+        &self,
+        steps: &[ConsoleStep],
+        dispatcher: &crate::runtime::ActionDispatcher,
+    ) {
+        for step in steps {
+            match step {
+                ConsoleStep::Delay { ms } => {
+                    std::thread::sleep(Duration::from_millis(u64::from((*ms).min(5_000))));
+                }
+                ConsoleStep::Workspace { target } => {
+                    let _ = self.switch_workspace_target(target);
+                }
+                ConsoleStep::Profile { name } => {
+                    let _ = self.pin_profile(Some(name.clone()));
+                }
+                ConsoleStep::Launch { target } => {
+                    if !target.trim().is_empty() {
+                        #[cfg(target_os = "macos")]
+                        let _ = std::process::Command::new("open").arg(target).spawn();
+                        #[cfg(target_os = "windows")]
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", target])
+                            .spawn();
+                        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+                        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+                    }
+                }
+                ConsoleStep::Bridge {
+                    app,
+                    op,
+                    args,
+                    fallback,
+                } => {
+                    if self.invoke_bridge(app, op, &args.to_string()).is_err()
+                        && !fallback.is_empty()
+                    {
+                        self.execute_steps(fallback, dispatcher);
+                    }
+                }
+                other => {
+                    if let Some(action) = Self::step_to_openlogi_action(other) {
+                        dispatcher.dispatch(&action, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_device_event(
+        &self,
+        event: &openlogi_console::events::DeviceEvent,
+        dispatcher: &crate::runtime::ActionDispatcher,
+    ) {
+        use openlogi_console::events::{DeviceEvent, TouchPhase};
+
+        match *event {
+            DeviceEvent::Press { control, down: true } => {
+                if (0x07..=0x0E).contains(&control) {
+                    let page = usize::from(control - 0x07);
+                    let _ = self.set_workspace(page);
+                    self.record_input(ConsoleInputEvent {
+                        kind: "page".into(),
+                        index: page,
+                        how: "press".into(),
+                    });
+                } else if (1..=6).contains(&control) {
+                    let idx = usize::from(control - 1);
+                    self.record_input(ConsoleInputEvent {
+                        kind: "knob".into(),
+                        index: idx,
+                        how: "press".into(),
+                    });
+                    let steps = self
+                        .inner
+                        .lock()
+                        .ok()
+                        .filter(|g| g.keys_live)
+                        .and_then(|g| {
+                            let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
+                            let ws = p.workspaces.get(g.workspace)?;
+                            ws.knobs.get(idx).map(|k| k.press.clone())
+                        })
+                        .unwrap_or_default();
+                    self.execute_steps(&steps, dispatcher);
+                } else {
+                    self.record_input(ConsoleInputEvent {
+                        kind: "button".into(),
+                        index: usize::from(control),
+                        how: "press".into(),
+                    });
+                    let key_id = control.to_string();
+                    let steps = self
+                        .inner
+                        .lock()
+                        .ok()
+                        .filter(|g| g.keys_live)
+                        .and_then(|g| {
+                            let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
+                            let ws = p.workspaces.get(g.workspace);
+                            ws.and_then(|w| w.buttons.get(&key_id))
+                                .or_else(|| p.buttons.get(&key_id))
+                                .map(|b| b.steps.clone())
+                        })
+                        .unwrap_or_default();
+                    self.execute_steps(&steps, dispatcher);
+                }
+            }
+            DeviceEvent::Rotate { control, delta } => {
+                let kind = if control == 0 { "wheel" } else { "knob" };
+                let idx = usize::from(control.saturating_sub(1));
+                let how = if delta < 0 { "left" } else { "right" };
+                self.record_input(ConsoleInputEvent {
+                    kind: kind.into(),
+                    index: idx,
+                    how: how.into(),
+                });
+                let steps: Vec<ConsoleStep> = self
+                    .inner
+                    .lock()
+                    .ok()
+                    .filter(|g| g.keys_live)
+                    .and_then(|g| {
+                        let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
+                        let ws = p.workspaces.get(g.workspace)?;
+                        let dial = if control == 0 {
+                            &ws.wheel
+                        } else {
+                            ws.knobs.get(idx)?
+                        };
+                        Some(if delta < 0 {
+                            dial.left.clone()
+                        } else {
+                            dial.right.clone()
+                        })
+                    })
+                    .unwrap_or_default();
+                self.execute_steps(&steps, dispatcher);
+            }
+            DeviceEvent::Touch {
+                phase: TouchPhase::End,
+                wheel: true,
+                ..
+            } => {
+                self.record_input(ConsoleInputEvent {
+                    kind: "wheel".into(),
+                    index: 0,
+                    how: "press".into(),
+                });
+                let steps = self
+                    .inner
+                    .lock()
+                    .ok()
+                    .filter(|g| g.keys_live)
+                    .and_then(|g| {
+                        let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
+                        let ws = p.workspaces.get(g.workspace)?;
+                        Some(ws.wheel.press.clone())
+                    })
+                    .unwrap_or_default();
+                self.execute_steps(&steps, dispatcher);
+            }
+            DeviceEvent::Touch {
+                phase: TouchPhase::End,
+                wheel: false,
+                x,
+                y,
+                ..
+            } => {
+                let col = usize::from(x / 90).min(3);
+                let row = usize::from(y / 90).min(2);
+                let cell = row * 4 + col;
+                self.record_input(ConsoleInputEvent {
+                    kind: "cell".into(),
+                    index: cell,
+                    how: "press".into(),
+                });
+                let steps: Vec<ConsoleStep> = self
+                    .inner
+                    .lock()
+                    .ok()
+                    .filter(|g| g.keys_live)
+                    .and_then(|g| {
+                        let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
+                        let ws = p.workspaces.get(g.workspace)?;
+                        ws.cells.get(cell).map(|c| c.steps.clone())
+                    })
+                    .unwrap_or_default();
+                self.execute_steps(&steps, dispatcher);
+            }
+            _ => {}
+        }
+    }
+
+    /// Publish the current console state into [`ObservableState`].
+    pub fn publish_snapshot(&self) {
+        let snapshot = {
+            let Ok(guard) = self.inner.lock() else {
+                return;
+            };
+            let desc = descriptor_for(guard.connected_model);
+            let caps = desc.capabilities();
+            let active_profile = guard
+                .active_profile_idx
+                .and_then(|i| guard.profiles.get(i));
+            let workspace_name = active_profile
+                .and_then(|p| p.workspaces.get(guard.workspace))
+                .map(|w| w.name.clone())
+                .unwrap_or_default();
+            let bridges = guard
+                .bridges
+                .values()
+                .map(|b| {
+                    let st = b.status();
+                    ConsoleBridgeSnapshot {
+                        app: st.app,
+                        port: st.port,
+                        connected: st.connected,
+                        state: st.state,
+                    }
+                })
+                .collect();
+            ObservedConsole {
+                serial: guard
+                    .connected_serial
+                    .clone()
+                    .unwrap_or_else(|| "loupedeck-ct-local".into()),
+                model: desc.name.to_string(),
+                display_name: desc.name.to_string(),
+                connected: guard.connected_serial.is_some(),
+                capabilities: ConsoleCapabilities {
+                    grid_cols: caps.grid_cols,
+                    grid_rows: caps.grid_rows,
+                    side_strips: caps.side_strips,
+                    encoders: caps.encoders,
+                    has_wheel: caps.has_wheel,
+                    rgb_buttons: caps.rgb_buttons,
+                    haptics: caps.haptics,
+                },
+                profile_id: active_profile.map(|p| p.id.clone()),
+                profile_name: active_profile.map(|p| p.name.clone()).unwrap_or_default(),
+                pinned: guard.pinned_profile_id.is_some(),
+                workspace: guard.workspace,
+                workspace_name,
+                keys_live: guard.keys_live,
+                brightness: guard.brightness,
+                last_input: guard.last_input.clone(),
+                input_seq: guard.input_seq,
+                last_action: guard.last_action.clone(),
+                bridges,
+                prismfield_needs_you: guard.prismfield_needs_you,
+            }
+        };
+        self.observable.set_consoles(vec![snapshot]);
+    }
+}
+
+fn map_ct_brightness(percent: u8) -> u8 {
+    let clamped = u16::from(percent.min(100));
+    u8::try_from(((clamped + 5) / 10).clamp(1, 10)).unwrap_or(8)
+}
+
+fn parse_console_key_combo(
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+    label: &str,
+) -> Option<openlogi_core::binding::KeyCombo> {
+    let key = label.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if meta {
+        parts.push("Cmd".to_string());
+    }
+    if ctrl {
+        parts.push("Ctrl".to_string());
+    }
+    if alt {
+        parts.push("Alt".to_string());
+    }
+    if shift {
+        parts.push("Shift".to_string());
+    }
+    let lower = key.to_ascii_lowercase();
+    let mapped_key = match lower.as_str() {
+        "esc" | "escape" => "Escape",
+        "ret" | "return" | "enter" => "Enter",
+        "bs" | "backspace" => "Backspace",
+        "del" | "delete" => "Delete",
+        "pgup" | "pageup" => "PageUp",
+        "pgdn" | "pagedown" => "PageDown",
+        "minus" => "-",
+        "equal" | "equals" => "=",
+        "lbracket" => "[",
+        "rbracket" => "]",
+        "backslash" => "\\",
+        "semicolon" => ";",
+        "quote" | "apostrophe" => "'",
+        "grave" | "backtick" => "`",
+        "comma" => ",",
+        "period" | "dot" => ".",
+        "slash" => "/",
+        _ => key,
+    };
+    parts.push(mapped_key.to_string());
+    parts.join("+").parse().ok()
+}
+
+fn resolve_profiles_dir(config: &ConsoleConfig) -> PathBuf {
+    if let Some(ref custom) = config.profiles_dir {
+        return PathBuf::from(custom);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    home.join(".config")
+        .join("openlogi")
+        .join("console")
+        .join("profiles")
+}
+
+fn legacy_ct_studio_profiles_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    #[cfg(target_os = "macos")]
+    let path = PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("com.palmhealthtech.ctstudio")
+        .join("profiles");
+    #[cfg(target_os = "windows")]
+    let path = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(home))
+        .join("com.palmhealthtech.ctstudio")
+        .join("profiles");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let path = PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("com.palmhealthtech.ctstudio")
+        .join("profiles");
+    path.is_dir().then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_device_steps_map_to_native_openlogi_actions() {
+        assert_eq!(
+            ConsoleController::step_to_openlogi_action(&ConsoleStep::OpenLogi {
+                action: "easy_switch_2".into(),
+                param: None,
+            }),
+            Some(Action::EasySwitchChannel2)
+        );
+        assert_eq!(
+            ConsoleController::step_to_openlogi_action(&ConsoleStep::OpenLogi {
+                action: "show_actions_ring".into(),
+                param: None,
+            }),
+            Some(Action::ShowActionsRing)
+        );
+        assert_eq!(
+            ConsoleController::step_to_openlogi_action(&ConsoleStep::OpenLogi {
+                action: "set_dpi_preset".into(),
+                param: Some("1".into()),
+            }),
+            Some(Action::SetDpiPreset(1))
+        );
+        assert_eq!(
+            ConsoleController::step_to_openlogi_action(&ConsoleStep::Bridge {
+                app: "prismfield".into(),
+                op: "focus_prismfield".into(),
+                args: serde_json::json!({}),
+                fallback: vec![],
+            }),
+            Some(Action::BridgeCommand {
+                app: "prismfield".into(),
+                op: "focus_prismfield".into(),
+                args_json: "{}".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn controller_publishes_console_state_and_switches_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ConsoleStore::new(tmp.path());
+        store
+            .save(&ConsoleProfile {
+                id: "blender".into(),
+                name: "Blender CT".into(),
+                apps: vec!["blender".into()],
+                home_workspace: 0,
+                workspaces: vec![
+                    openlogi_console::profile::WorkspaceDef {
+                        name: "Layout".into(),
+                        ..Default::default()
+                    },
+                    openlogi_console::profile::WorkspaceDef {
+                        name: "Sculpt".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let obs = Arc::new(ObservableState::new("0.9.0-test".into()));
+        let cfg = ConsoleConfig {
+            profiles_dir: Some(tmp.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let ctrl = ConsoleController::new(cfg, Arc::clone(&obs));
+
+        // Foreground switch selects Blender profile
+        ctrl.on_foreground_change(Some(&ForegroundApp {
+            id: "org.blenderfoundation.blender".into(),
+            display_name: "Blender".into(),
+        }));
+        let snap = obs.snapshot();
+        assert_eq!(snap.consoles.len(), 1);
+        assert_eq!(snap.consoles[0].profile_id.as_deref(), Some("blender"));
+        assert_eq!(snap.consoles[0].workspace_name, "Layout");
+
+        // Workspace switch updates snapshot
+        ctrl.switch_workspace_target("Sculpt").unwrap();
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "Sculpt");
+
+        // Input recording increments sequence for GPUI press-to-select
+        ctrl.record_input(ConsoleInputEvent {
+            kind: "cell".into(),
+            index: 3,
+            how: "press".into(),
+        });
+        assert_eq!(obs.snapshot().consoles[0].input_seq, 1);
+    }
+}

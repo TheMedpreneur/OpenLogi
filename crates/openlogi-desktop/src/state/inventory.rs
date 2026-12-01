@@ -12,7 +12,7 @@ use crate::services::assets::AssetResolver;
 use crate::services::assets::sync::{AssetTarget, model_key};
 use crate::services::ipc::{UnpairDevice, UnpairFailure, UnpairIntent};
 use crate::state::devices::{
-    DeviceRecord, adopt_transient_record, build_device_list, direct_key_prefix,
+    DeviceRecord, adopt_transient_record, append_consoles, build_device_list, direct_key_prefix,
     fold_by_inventory_key, persisted_display_name, record_wire_pid, sort_device_list,
 };
 
@@ -65,7 +65,8 @@ impl AppState {
         resolver: &AssetResolver,
         cameras: &[openlogi_camera::Camera],
     ) -> StateEvents {
-        let new_list = build_device_list(inventories, standalone, resolver, &self.config, cameras);
+        let mut new_list = build_device_list(inventories, standalone, resolver, &self.config, cameras);
+        append_consoles(&mut new_list, &self.consoles);
         // Adoption runs before anything else touches the config, and only for
         // a record the snapshot read online (`DeviceRecord::sighting_key`).
         // The agent never writes config, so the GUI is the only adopter.
@@ -88,7 +89,10 @@ impl AppState {
         // that `persist_identities` writes only a record's `sighting_key`,
         // and a grace-kept `Presence` is never a sighting.
         let new_list = if adopted {
-            build_device_list(inventories, standalone, resolver, &self.config, cameras)
+            let mut rebuilt =
+                build_device_list(inventories, standalone, resolver, &self.config, cameras);
+            append_consoles(&mut rebuilt, &self.consoles);
+            rebuilt
         } else {
             new_list
         };

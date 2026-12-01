@@ -119,7 +119,10 @@ pub(crate) fn action_icon_path(action: &Action) -> &'static str {
         | Action::TapKeyHoldingModifiers(_)
         | Action::HoldModifier(_)
         | Action::TypeText(_) => "action-icons/keyboard.svg",
-        Action::RunAppleScript(_) | Action::RunShellCommand(_) => "action-icons/terminal.svg",
+        Action::RunAppleScript(_) | Action::RunShellCommand(_) | Action::BridgeCommand { .. } => {
+            "action-icons/terminal.svg"
+        }
+        Action::ConsoleWorkspace(_) | Action::ConsoleProfile(_) => "action-icons/grid.svg",
     }
 }
 

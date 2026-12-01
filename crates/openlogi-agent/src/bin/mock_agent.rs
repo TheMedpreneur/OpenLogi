@@ -990,6 +990,7 @@ fn snapshot_of(state: &State) -> AgentSnapshot {
         lights: Vec::new(),
         flow: state.flow.status(),
         config_revision: openlogi_core::config::ConfigRevision::default(),
+        consoles: Vec::new(),
     }
 }
 
@@ -1602,6 +1603,69 @@ impl Agent for MockAgent {
         _session_id: u64,
     ) -> Result<(), ActionRingCommandError> {
         Err(ActionRingCommandError::SessionNotFound)
+    }
+
+    async fn console_pin_profile(
+        self,
+        _: Context,
+        _serial: String,
+        _profile_id: Option<String>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn console_set_workspace(
+        self,
+        _: Context,
+        _serial: String,
+        _workspace: usize,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn console_set_keys_live(
+        self,
+        _: Context,
+        _serial: String,
+        _live: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn console_set_brightness(
+        self,
+        _: Context,
+        _serial: String,
+        _percent: u8,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn console_trigger_haptic(
+        self,
+        _: Context,
+        _serial: String,
+        _waveform: u8,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn console_import_lp5(self, _: Context, _path: String) -> Result<String, String> {
+        Ok("mock-profile".into())
+    }
+
+    async fn console_invoke_bridge(
+        self,
+        _: Context,
+        _app: String,
+        _op: String,
+        _args_json: String,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn console_reload_profiles(self, _: Context) -> Result<(), String> {
+        Ok(())
     }
 }
 

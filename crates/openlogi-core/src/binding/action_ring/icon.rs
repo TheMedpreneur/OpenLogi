@@ -337,6 +337,8 @@ macro_rules! derive_action_icon {
                     | Action::HoldModifier(_) => Self::Keyboard,
                     Action::RunAppleScript(_) | Action::RunShellCommand(_) => Self::Terminal,
                     Action::OpenApplication(_) => Self::Applications,
+                    Action::ConsoleWorkspace(_) | Action::ConsoleProfile(_) => Self::Grid,
+                    Action::BridgeCommand { .. } => Self::Terminal,
                 }
             }
         }

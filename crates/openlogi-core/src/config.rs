@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 mod button_map;
+mod console;
 mod device;
 #[cfg(feature = "fs")]
 mod edit;
@@ -35,6 +36,7 @@ mod wheel_hold;
 #[cfg(feature = "fs")]
 mod tests;
 
+pub use console::{ConsoleBridgeEndpoint, ConsoleConfig};
 pub use device::{DeviceConfig, DeviceIdentity, DisableKey, LinkConfig, LinkOverrides};
 #[cfg(feature = "fs")]
 pub use edit::{ConfigEdit, DeviceEdit, DeviceEditError, DeviceSetting};
@@ -132,7 +134,9 @@ use crate::binding::{Binding, ButtonId, GestureDirection};
 /// next save; [`Config::load_from_path`] accepts supported versions `1` through
 /// [`SCHEMA_VERSION`] so an invalid or forward file fails loudly instead of
 /// silently losing bindings.
-pub const SCHEMA_VERSION: u32 = 11;
+/// v12 adds the optional `[console]` section for Loupedeck / creative consoles
+/// and localhost app bridges.
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// Top-level config document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +157,9 @@ pub struct Config {
     /// Cross-machine Flow handoff configuration.
     #[serde(default, skip_serializing_if = "FlowConfig::is_default")]
     pub flow: FlowConfig,
+    /// Standalone creative console (Loupedeck / Razer / MX Creative) settings.
+    #[serde(default, skip_serializing_if = "ConsoleConfig::is_default")]
+    pub console: ConsoleConfig,
     /// When set (see [`Self::ephemeral`]), [`Self::save_atomic`] is a no-op:
     /// this config never writes the on-disk file. Never true for a loaded or
     /// default-constructed config.
@@ -191,6 +198,7 @@ impl Default for Config {
             app_settings: AppSettings::default(),
             selected_device: None,
             flow: FlowConfig::default(),
+            console: ConsoleConfig::default(),
             devices: BTreeMap::new(),
             ephemeral: false,
             keyboard: KeyboardConfig::default(),

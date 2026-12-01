@@ -286,7 +286,7 @@ pub(super) fn transport_icon(
     saved_transport: Option<ObservedConnection>,
     pal: Palette,
 ) -> Svg {
-    let glyph = if matches!(record.kind, DeviceKind::Camera) {
+    let glyph = if matches!(record.kind, DeviceKind::Camera | DeviceKind::Console) {
         ConnectionGlyph::Cable
     } else {
         connection_glyph(
@@ -663,6 +663,10 @@ fn device_image(
             pal,
         )
         .into_any_element();
+    }
+    if record.kind == DeviceKind::Console {
+        return crate::features::console::visual::gallery(record.is_online(), pal)
+            .into_any_element();
     }
     if let Some(path) = record
         .asset

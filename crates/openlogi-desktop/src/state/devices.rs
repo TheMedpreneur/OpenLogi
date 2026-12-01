@@ -656,6 +656,48 @@ fn append_standalone(
     }
 }
 
+/// Append a first-class [`DeviceRecord`] for each creative console reported by the agent
+/// (Loupedeck CT/Live, Razer Stream Controller, etc.) so it appears in the Home gallery
+/// alongside mice, keyboards, and cameras and opens its own [`DetailTab::Console`] view.
+pub(super) fn append_consoles(
+    list: &mut Vec<DeviceRecord>,
+    consoles: &[openlogi_ipc::ObservedConsole],
+) {
+    for console in consoles {
+        let config_key = format!("console:{}", console.serial);
+        let route_key = config_key.clone();
+        list.push(DeviceRecord {
+            config_key,
+            canonical_key: None,
+            persistent: false,
+            route_key,
+            model_key: format!("console:{}", console.model.to_ascii_lowercase().replace(' ', "-")),
+            model_name: console.model.clone(),
+            display_name: console.display_name.clone(),
+            asset: None,
+            model_info: None,
+            codename: None,
+            wpid: None,
+            serial_number: Some(console.serial.clone()),
+            unit_id: [0; 4],
+            driver_id: Some("openlogi-console".into()),
+            registry_model_id: None,
+            route: None,
+            receiver_brand: None,
+            capture_id: None,
+            kind: DeviceKind::Console,
+            capabilities: None,
+            hidpp10: false,
+            light_capabilities: None,
+            slot: 0,
+            presence: Presence::listed(console.connected),
+            battery: None,
+            settings_revision: 0,
+            stale_pairings: Vec::new(),
+        });
+    }
+}
+
 /// Append an offline placeholder for every known device not already present in
 /// `list`, skipping unreachable devices and invalid transient identities.
 ///

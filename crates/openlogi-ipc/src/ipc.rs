@@ -194,7 +194,12 @@ pub use succession::Identity;
 ///      and `ActionRingIcon::{Channel1, Channel2, Channel3}` appended after
 ///      them — a device's move to another Easy-Switch channel, bound to a
 ///      button or an Actions Ring slot.
-pub const PROTOCOL_VERSION: u32 = 46;
+/// v47: `AgentSnapshot::consoles` (`ObservedConsole`) and console management
+///      RPCs (`console_pin_profile`, `console_set_workspace`,
+///      `console_set_keys_live`, `console_set_brightness`,
+///      `console_trigger_haptic`, `console_import_lp5`,
+///      `console_invoke_bridge`) appended.
+pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Environment variable through which the agent hands a supervised helper the
 /// run token it will serve, so the helper knows which agent it belongs to
@@ -347,6 +352,52 @@ pub struct AgentSnapshot {
     /// file at another revision reads the file to tell whether it is the one
     /// behind.
     pub config_revision: ConfigRevision,
+    /// Attached standalone creative consoles (Loupedeck CT/Live, Razer Stream
+    /// Controller, MX Creative Console) owned by the agent.
+    #[serde(default)]
+    pub consoles: Vec<ObservedConsole>,
+}
+
+/// Last physical control event on a console, used by the editor for press-to-select.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleInputEvent {
+    /// `"cell"` | `"knob"` | `"wheel"` | `"button"` | `"page"`
+    pub kind: String,
+    /// Control index within `kind`.
+    pub index: usize,
+    /// `"press"` | `"left"` | `"right"` | `"tap"`
+    pub how: String,
+}
+
+/// Live status of one localhost app bridge managed alongside the console.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleBridgeSnapshot {
+    pub app: String,
+    pub port: u16,
+    pub connected: bool,
+    pub state: BTreeMap<String, String>,
+}
+
+/// Runtime snapshot of one standalone creative console managed by `openlogi-agent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedConsole {
+    pub serial: String,
+    pub model: String,
+    pub display_name: String,
+    pub connected: bool,
+    pub capabilities: openlogi_core::device::ConsoleCapabilities,
+    pub profile_id: Option<String>,
+    pub profile_name: String,
+    pub pinned: bool,
+    pub workspace: usize,
+    pub workspace_name: String,
+    pub keys_live: bool,
+    pub brightness: u8,
+    pub last_input: Option<ConsoleInputEvent>,
+    pub input_seq: u64,
+    pub last_action: String,
+    pub bridges: Vec<ConsoleBridgeSnapshot>,
+    pub prismfield_needs_you: u64,
 }
 
 /// A standalone light as it reported itself to the agent.
@@ -1263,4 +1314,28 @@ pub trait Agent {
     /// held trigger cancels instead of choosing the slot last reported by
     /// [`Agent::action_ring_hover`].
     async fn action_ring_unhover(session_id: u64) -> Result<(), ActionRingCommandError>;
+
+    /// Pin a creative console to `profile_id`, or `None` to resume foreground-app switching.
+    async fn console_pin_profile(
+        serial: String,
+        profile_id: Option<String>,
+    ) -> Result<(), String>;
+    /// Switch the active workspace index on a creative console.
+    async fn console_set_workspace(serial: String, workspace: usize) -> Result<(), String>;
+    /// Toggle whether console presses inject live OS input or report-only for editing.
+    async fn console_set_keys_live(serial: String, live: bool) -> Result<(), String>;
+    /// Set console display backlight brightness (`0..=100`).
+    async fn console_set_brightness(serial: String, percent: u8) -> Result<(), String>;
+    /// Trigger a haptic waveform byte on a haptic-capable console.
+    async fn console_trigger_haptic(serial: String, waveform: u8) -> Result<(), String>;
+    /// Import a `.lp5` archive into the OpenLogi console profile store, returning the profile ID.
+    async fn console_import_lp5(path: String) -> Result<String, String>;
+    /// Invoke a localhost TCP app bridge operation (`blender`, `unrealeditor`, `prismfield`, …).
+    async fn console_invoke_bridge(
+        app: String,
+        op: String,
+        args_json: String,
+    ) -> Result<(), String>;
+    /// Reload creative console profiles from disk and immediately redraw connected hardware.
+    async fn console_reload_profiles() -> Result<(), String>;
 }

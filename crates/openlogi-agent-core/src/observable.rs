@@ -26,8 +26,8 @@ use openlogi_core::device::{DeviceInventory, StandaloneDevice};
 use openlogi_hook::Hook;
 use openlogi_ipc::{
     AgentSnapshot, AgentStatus, FlowPairingPhase, FlowPeerStatus, FlowStatus, ForegroundApps,
-    Generation, InventoryHealth, OBSERVE_HOLD, Observation, ObservedLight, PROTOCOL_VERSION,
-    PairingPhase, RECENT_APPS, SecureInput, VirtualKeyboardStatus,
+    Generation, InventoryHealth, OBSERVE_HOLD, Observation, ObservedConsole, ObservedLight,
+    PROTOCOL_VERSION, PairingPhase, RECENT_APPS, SecureInput, VirtualKeyboardStatus,
 };
 use tokio::sync::watch;
 
@@ -82,6 +82,7 @@ impl ObservableState {
                 lights: Vec::new(),
                 flow: FlowStatus::default(),
                 config_revision: ConfigRevision::default(),
+                consoles: Vec::new(),
             },
         });
         Self {
@@ -177,6 +178,17 @@ impl ObservableState {
             snapshot.inventory = inventories.to_vec();
             snapshot.standalone = standalone.to_vec();
             snapshot.status.hid_open_failures = hid_open_failures;
+            true
+        });
+    }
+
+    /// Publish the latest standalone creative console snapshots.
+    pub fn set_consoles(&self, consoles: Vec<ObservedConsole>) {
+        self.update(|snapshot| {
+            if snapshot.consoles == consoles {
+                return false;
+            }
+            snapshot.consoles = consoles;
             true
         });
     }

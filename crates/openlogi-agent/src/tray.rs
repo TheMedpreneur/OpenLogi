@@ -56,13 +56,14 @@ use objc2_app_kit::{
     NSWorkspaceSessionDidResignActiveNotification,
 };
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSString};
+use openlogi_agent_core::console::ConsoleController;
 use openlogi_agent_core::observable::ObservableState;
 use openlogi_agent_core::orchestrator::{SettingError, SharedHandles};
 use openlogi_core::brand::{self, DeeplinkCommand};
 use openlogi_core::config::{AppIcon, Config};
 use openlogi_core::device::{BatteryAttention, BatteryInfo, DeviceKind};
 use openlogi_hid::{DeviceIoSignal, DeviceRoute, WriteError};
-use openlogi_ipc::Observation;
+use openlogi_ipc::{Observation, ObservedConsole};
 use rust_i18n::t;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -281,6 +282,16 @@ enum Action {
     ShowLogs,
     /// Make this change to this device.
     Change(RoutedDevice, Change),
+    /// Perform a quick action on the managed creative console.
+    Console(ConsoleAction),
+}
+
+/// Quick actions exposed in the menu-bar tray for a managed creative console.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsoleAction {
+    NextWorkspace,
+    PreviousWorkspace,
+    SetKeysLive(bool),
 }
 
 define_class!(
@@ -402,6 +413,7 @@ impl MenuTarget {
             }),
             Some(Action::ShowLogs) => show_logs(),
             Some(Action::Change(device, change)) => self.change(device, change),
+            Some(Action::Console(action)) => self.console_action(action),
             None => warn!(tag, "menu-bar item with no action"),
         }
     }
@@ -457,6 +469,25 @@ impl MenuTarget {
                 refill(&device);
             });
         });
+    }
+
+    /// Run a creative-console quick action on the core runtime.
+    fn console_action(&self, action: ConsoleAction) {
+        let console = self.ivars().backend.server.console.clone();
+        self.ivars().backend.runtime.spawn(async move {
+            if let Err(error) = apply_console_action(&console, action) {
+                warn!(?action, %error, "menu-bar console action failed");
+            }
+        });
+    }
+}
+
+/// Apply a menu-bar [`ConsoleAction`] directly to the agent's [`ConsoleController`].
+fn apply_console_action(console: &ConsoleController, action: ConsoleAction) -> Result<(), String> {
+    match action {
+        ConsoleAction::NextWorkspace => console.switch_workspace_target("next"),
+        ConsoleAction::PreviousWorkspace => console.switch_workspace_target("prev"),
+        ConsoleAction::SetKeysLive(live) => console.set_keys_live(live),
     }
 }
 
@@ -850,6 +881,14 @@ fn populate_menu(menu: &NSMenu, target: &MenuTarget) {
     }
     status_item::add_separator(menu, mtm);
 
+    if !snapshot.consoles.is_empty() {
+        menu.addItem(&status_item::section_header(mtm, "Console"));
+        for console in &snapshot.consoles {
+            add_console_items(menu, target, console);
+        }
+        status_item::add_separator(menu, mtm);
+    }
+
     if let Some(app) = &model.app {
         let item = app_item(target, app);
         titles.push(
@@ -1132,6 +1171,7 @@ const fn kind_symbol(kind: DeviceKind) -> &'static str {
         DeviceKind::Headset => "headphones",
         DeviceKind::Camera => "web.camera",
         DeviceKind::Light => "lightbulb",
+        DeviceKind::Console => "slider.horizontal.3",
     }
 }
 
@@ -1203,11 +1243,137 @@ fn flow_item(target: &MenuTarget, flow: &FlowRow, title: &str) -> Retained<NSMen
     item
 }
 
+/// Add the status line and quick actions for one managed creative console.
+fn add_console_items(menu: &NSMenu, target: &MenuTarget, console: &ObservedConsole) {
+    let mtm = target.mtm();
+    let status = status_item::info_item(mtm, &console_status_line(console));
+    if let Some(image) = status_item::symbol(kind_symbol(DeviceKind::Console), None) {
+        status.setImage(Some(&image));
+    }
+    menu.addItem(&status);
+
+    menu.addItem(&target.action_item(
+        "Next Workspace",
+        Action::Console(ConsoleAction::NextWorkspace),
+    ));
+    menu.addItem(&target.action_item(
+        "Previous Workspace",
+        Action::Console(ConsoleAction::PreviousWorkspace),
+    ));
+    let keys_live = target.action_item(
+        "Toggle Keys Live",
+        Action::Console(ConsoleAction::SetKeysLive(!console.keys_live)),
+    );
+    keys_live.setState(if console.keys_live {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    menu.addItem(&keys_live);
+}
+
+/// Format the menu-bar status line for a managed creative console.
+fn console_status_line(console: &ObservedConsole) -> String {
+    let name = if console.display_name.trim().is_empty() {
+        "Loupedeck CT"
+    } else {
+        console.display_name.trim()
+    };
+    if !console.connected {
+        return format!("{name} · Disconnected");
+    }
+    let profile = console.profile_name.trim();
+    let workspace = console.workspace_name.trim();
+    match (profile.is_empty(), workspace.is_empty()) {
+        (false, false) => format!("{name} · {profile} / {workspace}"),
+        (false, true) => format!("{name} · {profile}"),
+        (true, false) => format!("{name} · {workspace}"),
+        (true, true) => format!("{name} · Connected"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::activity_macos::PowerState;
+    use openlogi_core::config::ConsoleConfig;
     use openlogi_hid::device_io_channel;
+
+    #[test]
+    fn console_status_line_formats_connected_and_disconnected_states() {
+        let mut console = ObservedConsole {
+            display_name: "Loupedeck CT".into(),
+            connected: true,
+            profile_name: "Studio".into(),
+            workspace_name: "Main".into(),
+            ..ObservedConsole::default()
+        };
+        assert_eq!(console_status_line(&console), "Loupedeck CT · Studio / Main");
+
+        console.workspace_name.clear();
+        assert_eq!(console_status_line(&console), "Loupedeck CT · Studio");
+
+        console.profile_name.clear();
+        assert_eq!(console_status_line(&console), "Loupedeck CT · Connected");
+
+        console.connected = false;
+        assert_eq!(console_status_line(&console), "Loupedeck CT · Disconnected");
+
+        console.display_name.clear();
+        assert_eq!(console_status_line(&console), "Loupedeck CT · Disconnected");
+    }
+
+    #[test]
+    fn console_actions_drive_controller_and_publish_observable_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile_dir = dir.path().join("tray-test");
+        std::fs::create_dir_all(&profile_dir).expect("create profile dir");
+        std::fs::write(
+            profile_dir.join("profile.toml"),
+            r#"
+id = "tray-test"
+name = "Tray Test"
+home_workspace = 0
+
+[[workspaces]]
+name = "Main"
+
+[[workspaces]]
+name = "Edit"
+"#,
+        )
+        .expect("write test profile");
+
+        let observable = Arc::new(ObservableState::new("test".into()));
+        let cfg = ConsoleConfig {
+            profiles_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..ConsoleConfig::default()
+        };
+        let controller = ConsoleController::new(cfg, Arc::clone(&observable));
+        controller
+            .pin_profile(Some("tray-test".into()))
+            .expect("pin tray-test profile");
+
+        let initial = observable.snapshot();
+        assert_eq!(initial.consoles.len(), 1);
+        assert_eq!(initial.consoles[0].workspace_name, "Main");
+        assert!(initial.consoles[0].keys_live);
+
+        apply_console_action(&controller, ConsoleAction::NextWorkspace).expect("next workspace");
+        assert_eq!(observable.snapshot().consoles[0].workspace_name, "Edit");
+
+        apply_console_action(&controller, ConsoleAction::PreviousWorkspace)
+            .expect("previous workspace");
+        assert_eq!(observable.snapshot().consoles[0].workspace_name, "Main");
+
+        apply_console_action(&controller, ConsoleAction::SetKeysLive(false))
+            .expect("disable keys live");
+        assert!(!observable.snapshot().consoles[0].keys_live);
+
+        apply_console_action(&controller, ConsoleAction::SetKeysLive(true))
+            .expect("enable keys live");
+        assert!(observable.snapshot().consoles[0].keys_live);
+    }
 
     #[test]
     fn a_session_switch_closes_the_gate_and_the_switch_back_reopens_it() {

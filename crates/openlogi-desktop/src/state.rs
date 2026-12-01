@@ -209,6 +209,8 @@ pub struct AppState {
     next_disable_keys_request_id: u64,
     /// Standalone-light sequencing and aggregate camera activity.
     lights: LightSession,
+    /// Attached creative consoles reported by `openlogi-agent`.
+    consoles: Vec<openlogi_ipc::ObservedConsole>,
     /// Which timer steps the backlight card is showing. A disclosure, not a
     /// keyboard setting: the keyboard keeps whatever duration was last
     /// written, and switching this writes nothing.
@@ -321,6 +323,7 @@ impl AppState {
             action_ring_editing_apps: BTreeMap::new(),
             pointer: PointerState::default(),
             lights: LightSession::default(),
+            consoles: Vec::new(),
             duration_steps: DurationSteps::Short,
             disable_keys_reads: DisableKeysReads::default(),
             next_disable_keys_request_id: 0,
@@ -344,6 +347,65 @@ impl AppState {
         }
         state
     }
+    /// Attached creative consoles (Loupedeck CT/Live, Razer Stream Controller,
+    /// MX Creative Console) reported by `openlogi-agent`.
+    #[must_use]
+    pub fn consoles(&self) -> &[openlogi_ipc::ObservedConsole] {
+        &self.consoles
+    }
+
+    /// Update the cached console snapshots from an agent observation.
+    pub(crate) fn set_consoles(
+        &mut self,
+        consoles: Vec<openlogi_ipc::ObservedConsole>,
+    ) -> StateEvents {
+        if self.consoles == consoles {
+            return StateEvents::default();
+        }
+        self.consoles = consoles;
+        StateEvents::from(StateEvent::InventoryChanged)
+    }
+
+    /// Pin or unpin a creative console profile via IPC.
+    pub fn console_pin_profile(&self, serial: String, profile_id: Option<String>) {
+        self.send_ipc(crate::services::ipc::ConsolePinProfile { serial, profile_id });
+    }
+
+    /// Switch the active workspace on a creative console via IPC.
+    pub fn console_set_workspace(&self, serial: String, workspace: usize) {
+        self.send_ipc(crate::services::ipc::ConsoleSetWorkspace { serial, workspace });
+    }
+
+    /// Toggle live key injection on a creative console via IPC.
+    pub fn console_set_keys_live(&self, serial: String, live: bool) {
+        self.send_ipc(crate::services::ipc::ConsoleSetKeysLive { serial, live });
+    }
+
+    /// Set creative console display brightness (`0..=100`) via IPC.
+    pub fn console_set_brightness(&self, serial: String, percent: u8) {
+        self.send_ipc(crate::services::ipc::ConsoleSetBrightness { serial, percent });
+    }
+
+    /// Trigger a haptic pulse on a creative console via IPC.
+    pub fn console_trigger_haptic(&self, serial: String, waveform: u8) {
+        self.send_ipc(crate::services::ipc::ConsoleTriggerHaptic { serial, waveform });
+    }
+
+    /// Invoke a localhost TCP app bridge operation via IPC.
+    pub fn console_invoke_bridge(&self, app: String, op: String, args_json: String) {
+        self.send_ipc(crate::services::ipc::ConsoleInvokeBridge { app, op, args_json });
+    }
+
+    /// Reload creative console profiles from disk and redraw connected hardware.
+    pub fn console_reload_profiles(&self) {
+        self.send_ipc(crate::services::ipc::ConsoleReloadProfiles);
+    }
+
+    /// Import a `.lp5` profile archive into the console store via IPC.
+    pub fn console_import_lp5(&self, path: String) {
+        self.send_ipc(crate::services::ipc::ConsoleImportLp5 { path });
+    }
+
     /// Send a device command to the agent over IPC, logging a dropped channel
     /// (the client thread is gone) rather than surfacing it.
     fn send_ipc(&self, command: impl Into<crate::services::ipc::Command>) -> bool {

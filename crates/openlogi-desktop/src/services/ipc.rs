@@ -77,7 +77,9 @@ pub use request::{
     ReloadConfig, RenameEasySwitchHost, RequestAccessibilityPrompt, RetryConnection, SetBacklight,
     SetDisableKeys, SetDpi, SetFnLock, SetForceSensing, SetLight, SetLightManualPower, SetLighting,
     SetPointerSpeed, SetReportRate, SetSidetone, SetSmartShift, StartFlowPairing, StartPairing,
-    StopFlowPairing, UnpairDevice,
+    StopFlowPairing, UnpairDevice, ConsoleImportLp5, ConsoleInvokeBridge, ConsolePinProfile,
+    ConsoleReloadProfiles, ConsoleSetBrightness,
+    ConsoleSetKeysLive, ConsoleSetWorkspace, ConsoleTriggerHaptic,
 };
 
 /// Complete identity of one Disable Keys write/reload transaction.
@@ -1316,6 +1318,7 @@ mod tests {
             lights: Vec::new(),
             flow: openlogi_ipc::FlowStatus::default(),
             config_revision: openlogi_core::config::ConfigRevision::default(),
+            consoles: Vec::new(),
         }
     }
 
