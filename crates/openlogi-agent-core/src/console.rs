@@ -406,12 +406,25 @@ impl ConsoleController {
                 return None;
             };
             let mut any_changed = false;
-            if let Some(pf) = guard.bridges.get_mut("prismfield") {
-                if !pf.is_connected() {
-                    let _ = pf.connect();
-                }
-                if pf.poll_state() {
-                    any_changed = true;
+            let ambient_apps: Vec<String> = guard
+                .config
+                .bridges
+                .iter()
+                .filter(|(_, ep)| ep.ambient)
+                .map(|(app, _)| app.clone())
+                .collect();
+            for app in ambient_apps {
+                if let Some(client) = guard.bridges.get_mut(&app) {
+                    let was_connected = client.is_connected();
+                    if !was_connected {
+                        let _ = client.connect();
+                    }
+                    if client.is_connected() != was_connected {
+                        any_changed = true;
+                    }
+                    if client.poll_state() {
+                        any_changed = true;
+                    }
                 }
             }
             let count = guard
