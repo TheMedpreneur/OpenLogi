@@ -3,17 +3,23 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Subcommand;
 
+pub mod api;
 pub mod assets;
 pub mod backlight;
 pub mod camera;
+pub mod console;
 pub mod diag;
 pub mod fixture;
+#[cfg(target_os = "macos")]
+mod input_monitoring;
 pub mod light;
 pub mod list;
 pub mod snapshot;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Versioned JSON automation through the running agent (no hardware fallback).
+    Api(api::ApiArgs),
     /// List connected Logitech HID++ devices.
     List(list::ListArgs),
     /// Read or persistently set the keyboard backlight (HID++ 0x1982).
@@ -34,15 +40,19 @@ pub enum Command {
     /// Inspect and control standalone Logitech lights.
     #[command(subcommand)]
     Light(light::LightCmd),
+    /// Inspect and control Loupedeck / creative consoles and app bridges.
+    #[command(subcommand)]
+    Console(console::ConsoleCmd),
 }
 
 impl Command {
     /// Dispatch the parsed subcommand and report the process exit status.
     ///
-    /// Only `list` reports a status of its own (nothing connected); every
-    /// other subcommand either succeeds or fails outright.
+    /// `list` distinguishes nothing connected; `api` emits its own JSON errors.
+    /// Other subcommands either succeed or fail outright.
     pub async fn run(self) -> Result<ExitCode> {
         match self {
+            Self::Api(command) => return api::run(command).await,
             Self::List(args) => return list::run(args).await,
             Self::Backlight(args) => backlight::run(args).await?,
             // Camera capture is blocking AVFoundation — no need for the async runtime.
@@ -54,6 +64,7 @@ impl Command {
             Self::Diag(cmd) => cmd.run().await?,
             Self::Fixture(cmd) => cmd.run().await?,
             Self::Light(cmd) => cmd.run().await?,
+            Self::Console(cmd) => cmd.run().await?,
         }
         Ok(ExitCode::SUCCESS)
     }

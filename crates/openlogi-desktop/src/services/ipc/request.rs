@@ -16,18 +16,25 @@
 
 use std::future::Future;
 
-use openlogi_core::config::Lighting;
+use openlogi_core::config::{ConfigRevision, Lighting};
 use openlogi_core::hid::{
-    DeviceRoute, Dpi, DpiInfo, LightCommand, ReceiverSelector, SmartShiftStatus, WriteError,
+    BacklightChange, BacklightState, DeviceRoute, DisableKeysMask, DisableKeysState, Dpi, DpiInfo,
+    EasySwitchHosts, FnLockState, ForceSensingInfo, LightCommand, OnboardState, PointerSpeed,
+    ReceiverSelector, ReportRate, ReportRateInfo, SidetoneLevel, SmartShiftStatus, WriteError,
 };
-use openlogi_ipc::{AgentClient, ConfigReloadError, PairingCommandError, PairingFailure};
+use openlogi_ipc::{
+    AgentClient, ChosenLight, ConfigReloadError, FlowPairTarget, FlowPairingCommandError,
+    PairingCommandError, PairingFailure, SavedConfig, SavedConfigVerdict,
+};
 use tarpc::client::RpcError;
 use tarpc::context;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
-use super::GuiUpdate;
-use crate::state::DeviceKey;
+use super::{
+    ConfigReloadContext, DisableKeysRequestContext, GuiUpdate, UnpairFailure, UnpairIntent,
+};
+use crate::state::{DeviceKey, FlowPairingRefusal};
 
 /// The GPUI-bound update stream a request may deliver through.
 pub(super) type UpdateSender = mpsc::UnboundedSender<GuiUpdate>;
@@ -97,10 +104,15 @@ fn log_rejection(what: &str, outcome: Result<Result<(), WriteError>, Unavailable
     }
 }
 
-/// Apply a DPI value to a device now.
+/// Write a DPI value to a device now, answered as [`GuiUpdate::DpiWritten`]
+/// with the device's verdict.
 pub struct SetDpi {
     pub route: DeviceRoute,
     pub dpi: Dpi,
+    pub key: DeviceKey,
+    /// The number the state gave this write, returned with the answer so it
+    /// is matched to the write it answers.
+    pub write: u64,
 }
 
 impl Request for SetDpi {
@@ -112,8 +124,13 @@ impl Request for SetDpi {
             .await
     }
 
-    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
-        log_rejection("DPI", outcome);
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let _ = updates.send(GuiUpdate::DpiWritten {
+            key: self.key,
+            write: self.write,
+            dpi: self.dpi,
+            result: or_unavailable(outcome),
+        });
     }
 }
 
@@ -138,6 +155,204 @@ impl Request for SetLighting {
 
     fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
         log_rejection("lighting", outcome);
+    }
+}
+
+/// Write keyboard Fn-lock now, answered as [`GuiUpdate::FnLockWritten`] with
+/// the state the keyboard echoes back.
+pub struct SetFnLock {
+    pub route: DeviceRoute,
+    pub fn_lock: bool,
+    pub key: DeviceKey,
+}
+
+impl Request for SetFnLock {
+    type Answer = Result<FnLockState, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .set_fn_lock(context::current(), self.route.clone(), self.fn_lock)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let _ = updates.send(GuiUpdate::FnLockWritten {
+            key: self.key,
+            result: or_unavailable(outcome),
+        });
+    }
+}
+
+/// Write a mouse's report rate now, answered as
+/// [`GuiUpdate::ReportRateWritten`] with what the mouse reads back.
+pub struct SetReportRate {
+    pub route: DeviceRoute,
+    pub rate: ReportRate,
+    pub key: DeviceKey,
+}
+
+impl Request for SetReportRate {
+    type Answer = Result<ReportRateInfo, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .set_report_rate(context::current(), self.route.clone(), self.rate)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let _ = updates.send(GuiUpdate::ReportRateWritten {
+            key: self.key,
+            route: self.route,
+            result: or_unavailable(outcome),
+        });
+    }
+}
+
+/// Write a mouse's pointer speed now, answered as
+/// [`GuiUpdate::PointerSpeedWritten`] with what the mouse reads back.
+pub struct SetPointerSpeed {
+    pub route: DeviceRoute,
+    pub speed: PointerSpeed,
+    pub key: DeviceKey,
+}
+
+impl Request for SetPointerSpeed {
+    type Answer = Result<PointerSpeed, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .set_pointer_speed(context::current(), self.route.clone(), self.speed)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let _ = updates.send(GuiUpdate::PointerSpeedWritten {
+            key: self.key,
+            result: or_unavailable(outcome),
+        });
+    }
+}
+
+/// Write a headset's sidetone level now, answered as
+/// [`GuiUpdate::SidetoneWritten`] with the level the headset confirms.
+pub struct SetSidetone {
+    pub route: DeviceRoute,
+    pub level: SidetoneLevel,
+    pub key: DeviceKey,
+}
+
+impl Request for SetSidetone {
+    type Answer = Result<SidetoneLevel, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .set_sidetone(context::current(), self.route.clone(), self.level)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let _ = updates.send(GuiUpdate::SidetoneWritten {
+            key: self.key,
+            result: or_unavailable(outcome),
+        });
+    }
+}
+
+/// Write the press force of a force-sensing button now, answered as
+/// [`GuiUpdate::ForceSensingWritten`] with what the device reads back.
+pub struct SetForceSensing {
+    pub route: DeviceRoute,
+    pub force: u16,
+    pub key: DeviceKey,
+    /// The number the state gave this write, returned with the answer so it
+    /// is matched to the write it answers.
+    pub write: u64,
+}
+
+impl Request for SetForceSensing {
+    type Answer = Result<ForceSensingInfo, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .set_force_sensing(context::current(), self.route.clone(), self.force)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let _ = updates.send(GuiUpdate::ForceSensingWritten {
+            key: self.key,
+            write: self.write,
+            force: self.force,
+            result: or_unavailable(outcome),
+        });
+    }
+}
+
+/// Apply one backlight change to a keyboard now, answered as
+/// [`GuiUpdate::BacklightWritten`] with what the keyboard reads back.
+pub struct SetBacklight {
+    pub route: DeviceRoute,
+    pub change: BacklightChange,
+    pub key: DeviceKey,
+    /// The number the device-read service gave this change, returned with
+    /// the answer so it is matched to the change it answers.
+    pub write: u64,
+}
+
+impl Request for SetBacklight {
+    type Answer = Result<BacklightState, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .set_backlight(context::current(), self.route.clone(), self.change)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let _ = updates.send(GuiUpdate::BacklightWritten {
+            key: self.key,
+            route: self.route,
+            write: self.write,
+            result: or_unavailable(outcome),
+        });
+    }
+}
+
+/// Name the computer on one Easy-Switch slot of a device now, answered as
+/// [`GuiUpdate::EasySwitchHostRenamed`] with the slots the device reads back.
+pub struct RenameEasySwitchHost {
+    pub route: DeviceRoute,
+    /// Zero-based slot index.
+    pub slot: u8,
+    pub name: String,
+    pub key: DeviceKey,
+    /// The number the device-read service gave this rename, returned with
+    /// the answer so it is matched to the rename it answers.
+    pub write: u64,
+}
+
+impl Request for RenameEasySwitchHost {
+    type Answer = Result<EasySwitchHosts, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .rename_easy_switch_host(
+                context::current(),
+                self.route.clone(),
+                self.slot,
+                self.name.clone(),
+            )
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let _ = updates.send(GuiUpdate::EasySwitchHostRenamed {
+            key: self.key,
+            route: self.route,
+            write: self.write,
+            result: or_unavailable(outcome),
+        });
     }
 }
 
@@ -257,6 +472,50 @@ pub struct ReadSmartShift {
     pub reply: oneshot::Sender<Result<SmartShiftStatus, WriteError>>,
 }
 
+/// Read a device's Disable Keys state; the answer goes back over `reply`.
+pub struct ReadDisableKeys {
+    pub route: DeviceRoute,
+    pub reply: oneshot::Sender<Result<DisableKeysState, WriteError>>,
+}
+
+impl Request for ReadDisableKeys {
+    type Answer = Result<DisableKeysState, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_disable_keys(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        let _ = self.reply.send(or_unavailable(outcome));
+    }
+}
+
+/// Guardedly replace a device's Disable Keys mask and report the confirmed
+/// device state to the transaction that requested it.
+pub struct SetDisableKeys {
+    pub context: DisableKeysRequestContext,
+    pub desired: DisableKeysMask,
+}
+
+impl Request for SetDisableKeys {
+    type Answer = Result<DisableKeysState, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .set_disable_keys(context::current(), self.context.route.clone(), self.desired)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let _ = updates.send(GuiUpdate::DisableKeysWriteResult {
+            context: self.context,
+            result: or_unavailable(outcome),
+        });
+    }
+}
+
 impl Request for ReadSmartShift {
     type Answer = Result<SmartShiftStatus, WriteError>;
 
@@ -271,14 +530,294 @@ impl Request for ReadSmartShift {
     }
 }
 
-/// Have the agent re-read `config.toml`.
+/// Read a mouse's report rate; the answer goes back over `reply`.
+pub struct ReadReportRate {
+    pub route: DeviceRoute,
+    pub reply: oneshot::Sender<Result<ReportRateInfo, WriteError>>,
+}
+
+impl Request for ReadReportRate {
+    type Answer = Result<ReportRateInfo, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_report_rate(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        let _ = self.reply.send(or_unavailable(outcome));
+    }
+}
+
+/// Read a mouse's pointer speed; the answer goes back over `reply`.
+pub struct ReadPointerSpeed {
+    pub route: DeviceRoute,
+    pub reply: oneshot::Sender<Result<PointerSpeed, WriteError>>,
+}
+
+impl Request for ReadPointerSpeed {
+    type Answer = Result<PointerSpeed, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_pointer_speed(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        let _ = self.reply.send(or_unavailable(outcome));
+    }
+}
+
+/// Read a headset's sidetone level; the answer goes back over `reply`.
+pub struct ReadSidetone {
+    pub route: DeviceRoute,
+    pub reply: oneshot::Sender<Result<SidetoneLevel, WriteError>>,
+}
+
+impl Request for ReadSidetone {
+    type Answer = Result<SidetoneLevel, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_sidetone(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        let _ = self.reply.send(or_unavailable(outcome));
+    }
+}
+
+/// Read the press force of a force-sensing button, with the range the device
+/// accepts; the answer goes back over `reply`.
+pub struct ReadForceSensing {
+    pub route: DeviceRoute,
+    pub reply: oneshot::Sender<Result<ForceSensingInfo, WriteError>>,
+}
+
+impl Request for ReadForceSensing {
+    type Answer = Result<ForceSensingInfo, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_force_sensing(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        let _ = self.reply.send(or_unavailable(outcome));
+    }
+}
+
+/// Read a keyboard's backlight; the answer goes back over `reply`.
+pub struct ReadBacklight {
+    pub route: DeviceRoute,
+    pub reply: oneshot::Sender<Result<BacklightState, WriteError>>,
+}
+
+impl Request for ReadBacklight {
+    type Answer = Result<BacklightState, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_backlight(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        let _ = self.reply.send(or_unavailable(outcome));
+    }
+}
+
+/// Read a device's Easy-Switch host slots; the answer goes back over
+/// `reply`.
+pub struct ReadEasySwitchHosts {
+    pub route: DeviceRoute,
+    pub reply: oneshot::Sender<Result<EasySwitchHosts, WriteError>>,
+}
+
+impl Request for ReadEasySwitchHosts {
+    type Answer = Result<EasySwitchHosts, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_easy_switch_hosts(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        let _ = self.reply.send(or_unavailable(outcome));
+    }
+}
+
+/// Read a keyboard's Fn-lock state; the answer goes back over `reply`.
+pub struct ReadFnLock {
+    pub route: DeviceRoute,
+    pub reply: oneshot::Sender<Result<FnLockState, WriteError>>,
+}
+
+impl Request for ReadFnLock {
+    type Answer = Result<FnLockState, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_fn_lock(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        let _ = self.reply.send(or_unavailable(outcome));
+    }
+}
+
+pub struct ReadOnboard {
+    pub route: DeviceRoute,
+    pub reply: oneshot::Sender<Result<OnboardState, WriteError>>,
+}
+
+impl Request for ReadOnboard {
+    type Answer = Result<OnboardState, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_onboard(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        let _ = self.reply.send(or_unavailable(outcome));
+    }
+}
+
+/// Have the agent re-read the `config.toml` the GUI just saved
+/// ([`openlogi_ipc::Agent::reload_saved_config`]).
 ///
 /// The loop holds this one until a connection exists and never answers it
 /// locally (module doc), so `deliver` only ever reports the agent's own
 /// verdict: a reload that did not happen is not one the agent refused.
-pub struct ReloadConfig;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadConfig {
+    /// The controls of lights the user set in the save without a write to
+    /// the light. A change made on the light to one of them gives way.
+    pub chosen: Vec<ChosenLight>,
+    /// The revision of `config.toml` that the save wrote. The agent takes a
+    /// file at another revision as edited after the save.
+    pub revision: ConfigRevision,
+    pub(crate) contexts: Vec<SavedReloadContext>,
+}
+
+/// An acknowledgement recipient and the saved revision it needs confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SavedReloadContext {
+    /// Application-wide saves retain the aggregate reload result.
+    General,
+    /// A hardware transaction must confirm its own save, not a later batch member.
+    DisableKeys {
+        context: DisableKeysRequestContext,
+        revision: ConfigRevision,
+    },
+    /// External adoption must confirm its own revision, not a later batch member.
+    Reconciled {
+        request_id: u64,
+        revision: ConfigRevision,
+    },
+}
+
+impl SavedReloadContext {
+    /// Identity used to replace a retry of the same transaction while batching.
+    pub(crate) fn context(&self) -> ConfigReloadContext {
+        match self {
+            Self::General => ConfigReloadContext::General,
+            Self::DisableKeys { context, .. } => ConfigReloadContext::DisableKeys(context.clone()),
+            Self::Reconciled { request_id, .. } => ConfigReloadContext::Reconciled(*request_id),
+        }
+    }
+
+    fn verdict(
+        &self,
+        submitted: ConfigRevision,
+        outcome: Result<SavedConfigVerdict, ConfigReloadError>,
+    ) -> Result<SavedConfigVerdict, ConfigReloadError> {
+        match (self, outcome) {
+            (
+                Self::DisableKeys { revision, .. } | Self::Reconciled { revision, .. },
+                Ok(SavedConfigVerdict::Accepted),
+            ) if *revision != submitted => Ok(SavedConfigVerdict::FileChangedAfterSave),
+            (_, outcome) => outcome,
+        }
+    }
+}
+
+impl Default for ReloadConfig {
+    fn default() -> Self {
+        Self {
+            chosen: Vec::new(),
+            revision: ConfigRevision::default(),
+            contexts: vec![SavedReloadContext::General],
+        }
+    }
+}
+
+impl ReloadConfig {
+    /// Confirm an adopted file without changing general-save error presentation.
+    pub(crate) fn reconciled(request_id: u64, revision: ConfigRevision) -> Self {
+        Self {
+            contexts: vec![SavedReloadContext::Reconciled {
+                request_id,
+                revision,
+            }],
+            revision,
+            ..Default::default()
+        }
+    }
+
+    /// Also confirm a later general save while external-file reconciliation is pending.
+    pub(crate) fn track_reconciliation(&mut self, request_id: u64) {
+        self.contexts.push(SavedReloadContext::Reconciled {
+            request_id,
+            revision: self.revision,
+        });
+    }
+
+    pub(crate) fn disable_keys(
+        context: DisableKeysRequestContext,
+        revision: ConfigRevision,
+    ) -> Self {
+        Self {
+            contexts: vec![SavedReloadContext::DisableKeys { context, revision }],
+            revision,
+            ..Default::default()
+        }
+    }
+}
 
 impl Request for ReloadConfig {
+    type Answer = Result<SavedConfigVerdict, ConfigReloadError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        let saved = SavedConfig {
+            revision: self.revision,
+            chosen: self.chosen.clone(),
+        };
+        client
+            .reload_saved_config_with_verdict(context::current(), saved)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        report_saved_reload(self.contexts, self.revision, outcome, updates);
+    }
+}
+
+/// Have the agent re-read a `config.toml` it did not see the GUI save, as at
+/// startup, so edits made while the GUI was closed apply
+/// ([`openlogi_ipc::Agent::reload_config`]). Held and answered like
+/// [`ReloadConfig`].
+pub struct LoadConfig;
+
+impl Request for LoadConfig {
     type Answer = Result<(), ConfigReloadError>;
 
     async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
@@ -286,8 +825,26 @@ impl Request for ReloadConfig {
     }
 
     fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
-        if let Ok(verdict) = outcome {
-            let _ = updates.send(GuiUpdate::ConfigReloadResult(verdict));
+        if let Ok(result) = outcome {
+            let _ = updates.send(GuiUpdate::ConfigLoadResult { result });
+        }
+    }
+}
+
+/// Report the agent's verdict on a held reload. A reload that did not happen
+/// is not one the agent refused, so it reports nothing.
+fn report_saved_reload(
+    contexts: impl IntoIterator<Item = SavedReloadContext>,
+    submitted: ConfigRevision,
+    outcome: Result<Result<SavedConfigVerdict, ConfigReloadError>, Unavailable>,
+    updates: &UpdateSender,
+) {
+    if let Ok(verdict) = outcome {
+        for context in contexts {
+            let _ = updates.send(GuiUpdate::ConfigReloadResult {
+                context: context.context(),
+                result: context.verdict(submitted, verdict.clone()),
+            });
         }
     }
 }
@@ -306,6 +863,23 @@ impl Request for RequestAccessibilityPrompt {
         client
             .request_accessibility_prompt(context::current())
             .await
+    }
+
+    fn deliver(self, _: Result<Self::Answer, Unavailable>, _: &UpdateSender) {}
+}
+
+/// Try the agent again now, at the user's request, instead of at the loop's
+/// own pace: connect at once and, if nothing answers, launch it without
+/// waiting out the spawn reflex. The observe loop handles it before dispatch
+/// (it starts a fresh outage); over a live connection there is nothing to
+/// retry, so running it asks the agent nothing.
+pub struct RetryConnection;
+
+impl Request for RetryConnection {
+    type Answer = ();
+
+    fn call(&self, _: &AgentClient) -> impl Future<Output = Result<Self::Answer, RpcError>> + Send {
+        std::future::ready(Ok(()))
     }
 
     fn deliver(self, _: Result<Self::Answer, Unavailable>, _: &UpdateSender) {}
@@ -363,9 +937,7 @@ impl Request for PairDevice {
     }
 }
 
-/// End the pairing session. Nothing to report when the agent is unreachable:
-/// there is no session left for the window to wait on, and the observed state
-/// says so.
+/// End the pairing session, acknowledging only after the agent releases it.
 pub struct CancelPairing;
 
 impl Request for CancelPairing {
@@ -376,11 +948,314 @@ impl Request for CancelPairing {
     }
 
     fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
-        if let Ok(Err(refused)) = outcome {
-            let _ = updates.send(GuiUpdate::PairingUndeliverable(PairingFailure::from(
-                refused,
-            )));
+        match outcome {
+            Ok(Ok(())) => {
+                let _ = updates.send(GuiUpdate::PairingCancelled);
+            }
+            other => report_pairing_refusal(updates, other),
         }
+    }
+}
+
+/// Report a Flow pairing command the agent did not take. Progress after an
+/// accepted command shows in the snapshot's `FlowStatus::pairing`, so an
+/// accepted one reports nothing.
+fn report_flow_pairing_refusal(
+    updates: &UpdateSender,
+    outcome: Result<Result<(), FlowPairingCommandError>, Unavailable>,
+) {
+    let refusal = match outcome {
+        Ok(Ok(())) => return,
+        Ok(Err(refused)) => FlowPairingRefusal::Refused(refused),
+        Err(Unavailable) => FlowPairingRefusal::AgentUnreachable,
+    };
+    let _ = updates.send(GuiUpdate::FlowPairingRefused(refusal));
+}
+
+/// Open Flow pairing, so this computer and the others with pairing open find
+/// each other.
+pub struct StartFlowPairing;
+
+impl Request for StartFlowPairing {
+    type Answer = Result<(), FlowPairingCommandError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client.start_flow_pairing(context::current()).await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        report_flow_pairing_refusal(updates, outcome);
+    }
+}
+
+/// Pair with a nearby computer or one at an address.
+pub struct PairFlowPeer {
+    pub target: FlowPairTarget,
+}
+
+impl Request for PairFlowPeer {
+    type Answer = Result<(), FlowPairingCommandError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .pair_flow_peer(context::current(), self.target.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        report_flow_pairing_refusal(updates, outcome);
+    }
+}
+
+/// The user saw the same code on both computers.
+pub struct ConfirmFlowPairing;
+
+impl Request for ConfirmFlowPairing {
+    type Answer = Result<(), FlowPairingCommandError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client.confirm_flow_pairing(context::current()).await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        report_flow_pairing_refusal(updates, outcome);
+    }
+}
+
+/// End the current Flow pairing attempt, or dismiss its result; pairing
+/// stays open.
+pub struct CancelFlowPairing;
+
+impl Request for CancelFlowPairing {
+    type Answer = Result<(), FlowPairingCommandError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client.cancel_flow_pairing(context::current()).await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        report_flow_pairing_refusal(updates, outcome);
+    }
+}
+
+/// Close Flow pairing. An unreachable agent has nothing open to close.
+pub struct StopFlowPairing;
+
+impl Request for StopFlowPairing {
+    type Answer = ();
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client.stop_flow_pairing(context::current()).await
+    }
+
+    fn deliver(self, _: Result<Self::Answer, Unavailable>, _: &UpdateSender) {}
+}
+
+/// Pin a creative console to `profile_id`, or `None` to follow foreground apps.
+pub struct ConsolePinProfile {
+    pub serial: String,
+    pub profile_id: Option<String>,
+}
+
+impl Request for ConsolePinProfile {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_pin_profile(context::current(), self.serial.clone(), self.profile_id.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_pin_profile");
+        }
+    }
+}
+
+/// Switch the active workspace index on a creative console.
+pub struct ConsoleSetWorkspace {
+    pub serial: String,
+    pub workspace: usize,
+}
+
+impl Request for ConsoleSetWorkspace {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_set_workspace(context::current(), self.serial.clone(), self.workspace)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_set_workspace");
+        }
+    }
+}
+
+/// Toggle live OS key injection on a creative console.
+pub struct ConsoleSetKeysLive {
+    pub serial: String,
+    pub live: bool,
+}
+
+impl Request for ConsoleSetKeysLive {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_set_keys_live(context::current(), self.serial.clone(), self.live)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_set_keys_live");
+        }
+    }
+}
+
+/// Set creative console display brightness (`0..=100`).
+pub struct ConsoleSetBrightness {
+    pub serial: String,
+    pub percent: u8,
+}
+
+impl Request for ConsoleSetBrightness {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_set_brightness(context::current(), self.serial.clone(), self.percent)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_set_brightness");
+        }
+    }
+}
+
+/// Trigger a haptic waveform byte on a creative console.
+pub struct ConsoleTriggerHaptic {
+    pub serial: String,
+    pub waveform: u8,
+}
+
+impl Request for ConsoleTriggerHaptic {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_trigger_haptic(context::current(), self.serial.clone(), self.waveform)
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_trigger_haptic");
+        }
+    }
+}
+
+/// Invoke a localhost TCP app bridge operation.
+pub struct ConsoleInvokeBridge {
+    pub app: String,
+    pub op: String,
+    pub args_json: String,
+}
+
+impl Request for ConsoleInvokeBridge {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_invoke_bridge(
+                context::current(),
+                self.app.clone(),
+                self.op.clone(),
+                self.args_json.clone(),
+            )
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_invoke_bridge");
+        }
+    }
+}
+
+/// Reload console profiles from disk and redraw connected hardware.
+pub struct ConsoleReloadProfiles;
+
+impl Request for ConsoleReloadProfiles {
+    type Answer = Result<(), String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client.console_reload_profiles(context::current()).await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_reload_profiles");
+        }
+    }
+}
+
+/// Import a `.lp5` profile archive into the OpenLogi console store.
+pub struct ConsoleImportLp5 {
+    pub path: String,
+}
+
+impl Request for ConsoleImportLp5 {
+    type Answer = Result<String, String>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .console_import_lp5(context::current(), self.path.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
+        if let Ok(Err(error)) = outcome {
+            warn!(%error, "agent rejected console_import_lp5");
+        }
+    }
+}
+
+/// Remove one pairing from its receiver, answered as
+/// [`GuiUpdate::DeviceUnpaired`] so local state changes only once the
+/// receiver has let the pairing go.
+pub struct UnpairDevice {
+    pub route: DeviceRoute,
+    /// What the pairing's removal is for.
+    pub intent: UnpairIntent,
+}
+
+impl Request for UnpairDevice {
+    type Answer = Result<(), PairingFailure>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .unpair_device(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let result = match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(failure)) => Err(UnpairFailure::Refused(failure)),
+            Err(Unavailable) => Err(UnpairFailure::AgentUnreachable),
+        };
+        let _ = updates.send(GuiUpdate::DeviceUnpaired {
+            route: self.route,
+            intent: self.intent,
+            result,
+        });
     }
 }
 
@@ -447,13 +1322,46 @@ commands! {
     SetLight,
     SetLightManualPower,
     SetSmartShift,
+    SetFnLock,
+    SetReportRate,
+    SetPointerSpeed,
+    SetSidetone,
+    SetForceSensing,
+    SetBacklight,
+    RenameEasySwitchHost,
     ReadDpi,
     ReadSmartShift,
+    ReadFnLock,
+    ReadReportRate,
+    ReadPointerSpeed,
+    ReadSidetone,
+    ReadForceSensing,
+    ReadBacklight,
+    ReadEasySwitchHosts,
+    LoadConfig,
+    ReadDisableKeys,
+    SetDisableKeys,
+    ReadOnboard,
     ReloadConfig,
     RequestAccessibilityPrompt,
+    RetryConnection,
     StartPairing,
     PairDevice,
     CancelPairing,
+    UnpairDevice,
+    StartFlowPairing,
+    PairFlowPeer,
+    ConfirmFlowPairing,
+    CancelFlowPairing,
+    StopFlowPairing,
+    ConsolePinProfile,
+    ConsoleSetWorkspace,
+    ConsoleSetKeysLive,
+    ConsoleSetBrightness,
+    ConsoleTriggerHaptic,
+    ConsoleInvokeBridge,
+    ConsoleReloadProfiles,
+    ConsoleImportLp5,
     #[cfg(all(target_os = "macos", debug_assertions))]
     PollEventMonitor,
 }
@@ -491,19 +1399,35 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_that_found_no_agent_reports_nothing() {
+    fn a_cancel_that_found_no_agent_releases_the_local_wait_with_an_error() {
         let (updates, mut received) = mpsc::unbounded_channel();
 
         CancelPairing.deliver(Err(Unavailable), &updates);
 
-        assert!(received.try_recv().is_err());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(GuiUpdate::PairingUndeliverable(
+                PairingFailure::AgentRestarted
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_completed_cancel_acknowledges_even_without_a_snapshot_change() {
+        let (updates, mut received) = mpsc::unbounded_channel();
+        CancelPairing.deliver(Ok(Ok(())), &updates);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(GuiUpdate::PairingCancelled)
+        ));
     }
 
     #[test]
     fn a_reload_that_never_reached_the_agent_is_not_a_verdict() {
         let (updates, mut received) = mpsc::unbounded_channel();
 
-        ReloadConfig.deliver(Err(Unavailable), &updates);
+        ReloadConfig::default().deliver(Err(Unavailable), &updates);
+        LoadConfig.deliver(Err(Unavailable), &updates);
 
         assert!(received.try_recv().is_err());
     }
