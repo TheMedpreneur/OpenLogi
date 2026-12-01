@@ -20,6 +20,8 @@ pub const DEFAULT_BLENDER_PORT: u16 = 47710;
 pub const DEFAULT_UNREAL_PORT: u16 = 47711;
 /// Default localhost port for the ambient Prismfield activity bridge.
 pub const DEFAULT_PRISMFIELD_PORT: u16 = 47712;
+/// Default localhost port for the PrismForge 2D/2.5D rigging & animation studio bridge.
+pub const DEFAULT_PRISMFORGE_PORT: u16 = 47713;
 
 /// Declarative endpoint configuration for an external localhost bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +50,11 @@ pub fn default_endpoints() -> Vec<BridgeEndpoint> {
         BridgeEndpoint {
             app: "prismfield".into(),
             port: DEFAULT_PRISMFIELD_PORT,
+            ambient: true,
+        },
+        BridgeEndpoint {
+            app: "prismforge".into(),
+            port: DEFAULT_PRISMFORGE_PORT,
             ambient: true,
         },
     ]

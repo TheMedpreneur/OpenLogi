@@ -73,6 +73,13 @@ fn default_bridges() -> BTreeMap<String, ConsoleBridgeEndpoint> {
                 ambient: true,
             },
         ),
+        (
+            "prismforge".to_string(),
+            ConsoleBridgeEndpoint {
+                port: 47713,
+                ambient: true,
+            },
+        ),
     ])
 }
 

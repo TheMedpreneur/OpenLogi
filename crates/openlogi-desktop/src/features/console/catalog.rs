@@ -71,10 +71,20 @@ pub(super) const BRIDGE_ACTIONS: &[(&str, &str, &str)] = &[
     ("unrealeditor", "save_all", "Save All"),
     ("unrealeditor", "build_lighting", "Build Lighting"),
     ("unrealeditor", "focus_selected", "Focus Selected"),
+    ("prismforge", "focus_prismforge", "Focus Window"),
+    ("prismforge", "toggle_mode", "Build / Animate"),
+    ("prismforge", "play_pause", "Play / Pause"),
+    ("prismforge", "prev_frame", "Previous Frame"),
+    ("prismforge", "next_frame", "Next Frame"),
+    ("prismforge", "one_click_rig", "One-Click Rig"),
+    ("prismforge", "export", "Open Export"),
+    ("prismforge", "toggle_lighting_25d", "2.5D Lighting"),
+    ("prismforge", "toggle_puppet_25d", "2.5D Puppet"),
 ];
 
 /// Display sections for grouping [`BRIDGE_ACTIONS`] in the App Bridges tab.
 pub(super) const BRIDGE_APP_GROUPS: &[(&str, &str)] = &[
+    ("prismforge", "PrismForge"),
     ("prismfield", "Prismfield"),
     ("blender", "Blender"),
     ("unrealeditor", "Unreal Editor"),
