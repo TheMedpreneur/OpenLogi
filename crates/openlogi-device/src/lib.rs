@@ -11,6 +11,29 @@
 //! than trusted — CI's `wasm (portable crates)` job builds this crate for a
 //! target with no OS underneath it, so a dependency that assumes one fails
 //! there and nowhere else.
+//!
+//! ## Peripheral integration seam
+//!
+//! OpenLogi currently operates two independent device stacks:
+//! - **Logitech HID++** (this crate, `openlogi-hid`): vendor 0x046D hard filter,
+//!   Unifying/Bolt receivers, mice/keyboards/keypads/Litra.
+//! - **Loupedeck-family serial** (`openlogi-console`): USB CDC ACM + WebSocket
+//!   framing, Loupedeck CT/Live/S, Razer Stream Controller/X.
+//!
+//! The only bridge between them today is [`openlogi_console::profile::ConsoleStep::OpenLogi`],
+//! which translates a console button press into a native OpenLogi [`Action`]
+//! (e.g. `CycleDpiPreset`, `ToggleSmartShift`, `EasySwitchChannelN`). There is
+//! no generic peripheral bus, no MIDI path, and no shared device registry.
+//!
+//! A future generic peripheral/MIDI path would attach to the
+//! [`backend::HidBackend`] trait (the hardware-agnostic HID report pipe) and
+//! the [`channel::route::DeviceRoute`]/[`inventory::Enumerator`] discovery
+//! types. The write layer ([`write`] module) already operates over any
+//! `HidBackend`, so a new backend implementation (e.g. MIDI over USB raw HID,
+//! HID++ over a different transport) can be slotted in without changing the
+//! feature logic. The [`session`] capture/host-switch abstractions are the
+//! integration points for routing input from any new peripheral type into the
+//! agent's action dispatcher.
 
 #![deny(missing_docs)]
 #![deny(rustdoc::bare_urls)]

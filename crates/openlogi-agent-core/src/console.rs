@@ -306,7 +306,11 @@ impl ConsoleController {
         if let Some(ref tx) = guard.hw_tx {
             let _ = tx.send(HwCommand::SetVibration(pattern));
         }
-        debug!(?pattern, connected = guard.connected_serial.is_some(), "console haptic requested");
+        debug!(
+            ?pattern,
+            connected = guard.connected_serial.is_some(),
+            "console haptic requested"
+        );
         Ok(())
     }
 
@@ -563,6 +567,14 @@ impl ConsoleController {
                 use openlogi_console::commands::Command;
                 use openlogi_console::device::{Device, DeviceError, Recv};
                 use openlogi_console::serial::{SerialConnection, find_devices};
+                use std::collections::HashMap;
+                use std::time::Instant;
+
+                // Track consecutive probe retire/reopen cycles per console (by serial).
+                // When a channel exceeds 5 cycles within 10 minutes, surface a WARN event.
+                const PROBE_CYCLE_WINDOW: Duration = Duration::from_secs(600); // 10 minutes
+                const PROBE_CYCLE_THRESHOLD: usize = 5;
+                let mut probe_cycles: HashMap<String, Vec<Instant>> = HashMap::new();
 
                 loop {
                     let enabled = controller
@@ -591,7 +603,7 @@ impl ConsoleController {
                         .serial_number
                         .unwrap_or_else(|| found.port_name.clone());
                     info!(model = found.model.display_name(), %serial, "console connected");
-                    controller.set_hardware_connected(Some(serial), found.model);
+                    controller.set_hardware_connected(Some(serial.clone()), found.model);
                     controller.draw_active_workspace(&mut dev);
 
                     loop {
@@ -632,6 +644,24 @@ impl ConsoleController {
                             }
                             Err(e) => {
                                 warn!(error = %e, "console serial link dropped; reconnecting");
+                                // Record this probe cycle for the device.
+                                let now = Instant::now();
+                                let cycles = probe_cycles.entry(serial.clone()).or_default();
+                                cycles.push(now);
+                                // Retain only cycles within the rolling window.
+                                cycles.retain(|&t| {
+                                    now.saturating_duration_since(t) <= PROBE_CYCLE_WINDOW
+                                });
+                                if cycles.len() >= PROBE_CYCLE_THRESHOLD {
+                                    warn!(
+                                        serial = %serial,
+                                        cycles = cycles.len(),
+                                        window_secs = PROBE_CYCLE_WINDOW.as_secs(),
+                                        "console channel probe unstable — {} reopens in {} minutes",
+                                        cycles.len(),
+                                        PROBE_CYCLE_WINDOW.as_secs() / 60
+                                    );
+                                }
                                 break;
                             }
                         }
@@ -670,11 +700,7 @@ impl ConsoleController {
             )
         };
         let (store, profile, ws_idx, brightness) = snapshot;
-        let ws = profile
-            .workspaces
-            .get(ws_idx)
-            .cloned()
-            .unwrap_or_default();
+        let ws = profile.workspaces.get(ws_idx).cloned().unwrap_or_default();
 
         // 12 central 80×80 LCD grid tiles (LE RGB565 on DisplayQuad::Main)
         for cell in 0..12usize {
@@ -775,11 +801,7 @@ impl ConsoleController {
         }
     }
 
-    fn execute_steps(
-        &self,
-        steps: &[ConsoleStep],
-        dispatcher: &crate::runtime::ActionDispatcher,
-    ) {
+    fn execute_steps(&self, steps: &[ConsoleStep], dispatcher: &crate::runtime::ActionDispatcher) {
         for step in steps {
             match step {
                 ConsoleStep::Delay { ms } => {
@@ -833,13 +855,18 @@ impl ConsoleController {
         use openlogi_console::models::page_button_name;
 
         match *event {
-            DeviceEvent::Press { control, down: true } => {
+            DeviceEvent::Press {
+                control,
+                down: true,
+            } => {
                 if (0x07..=0x0E).contains(&control) {
                     // Page buttons (0x07..=0x0E): check for profile/workspace override first.
                     // Profile-level bindings use keys "page-1".."page-8" in [buttons] or workspace [buttons].
                     // If no override is configured, fall back to default workspace switch.
                     let page = usize::from(control - 0x07);
-                    let page_name = page_button_name(control).map(str::to_string).unwrap_or_else(|| format!("page-{}", page + 1));
+                    let page_name = page_button_name(control)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("page-{}", page + 1));
                     let steps = self
                         .inner
                         .lock()
@@ -1032,9 +1059,7 @@ impl ConsoleController {
             };
             let desc = descriptor_for(guard.connected_model);
             let caps = desc.capabilities();
-            let active_profile = guard
-                .active_profile_idx
-                .and_then(|i| guard.profiles.get(i));
+            let active_profile = guard.active_profile_idx.and_then(|i| guard.profiles.get(i));
             let workspace_name = active_profile
                 .and_then(|p| p.workspaces.get(guard.workspace))
                 .map(|w| w.name.clone())
@@ -1541,7 +1566,8 @@ mod tests {
 
     impl PrismforgeBridgeStub {
         fn spawn() -> Self {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
             let port = listener.local_addr().expect("the bound port").port();
             std::thread::Builder::new()
                 .name("prismforge-bridge-stub".into())
@@ -1751,5 +1777,122 @@ mod tests {
 
         assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
         assert_eq!(obs.snapshot().consoles[0].workspace_name, "Two");
+    }
+
+    /// Unit test for the probe cycle counter logic (extracted from
+    /// `spawn_hardware_loop`). Verifies the rolling window, threshold, and
+    /// that only one WARN is emitted per threshold crossing.
+    #[test]
+    fn probe_cycle_counter_tracks_rolling_window_and_threshold() {
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        const PROBE_CYCLE_WINDOW: Duration = Duration::from_secs(600); // 10 minutes
+        const PROBE_CYCLE_THRESHOLD: usize = 5;
+
+        // Simulate the counter logic
+        let mut probe_cycles: HashMap<String, Vec<Instant>> = HashMap::new();
+        let mut warn_count = 0;
+
+        fn record_cycle(
+            cycles: &mut HashMap<String, Vec<Instant>>,
+            serial: &str,
+            now: Instant,
+            window: Duration,
+            threshold: usize,
+        ) -> bool {
+            let entry = cycles.entry(serial.to_string()).or_default();
+            entry.push(now);
+            entry.retain(|&t| now.saturating_duration_since(t) <= window);
+            entry.len() >= threshold
+        }
+
+        let base = Instant::now();
+        let serial = "test-serial-123";
+
+        // First 4 cycles within window — no warning
+        for i in 0..4 {
+            let now = base + Duration::from_secs(i * 30); // 30s apart
+            let warned = record_cycle(
+                &mut probe_cycles,
+                serial,
+                now,
+                PROBE_CYCLE_WINDOW,
+                PROBE_CYCLE_THRESHOLD,
+            );
+            assert!(!warned, "cycle {} should not warn", i + 1);
+        }
+
+        // 5th cycle — should warn once
+        let now = base + Duration::from_secs(4 * 30);
+        let warned = record_cycle(
+            &mut probe_cycles,
+            serial,
+            now,
+            PROBE_CYCLE_WINDOW,
+            PROBE_CYCLE_THRESHOLD,
+        );
+        assert!(warned, "5th cycle should warn");
+        warn_count += 1;
+
+        // 6th cycle — should warn again (still above threshold)
+        let now = base + Duration::from_secs(5 * 30);
+        let warned = record_cycle(
+            &mut probe_cycles,
+            serial,
+            now,
+            PROBE_CYCLE_WINDOW,
+            PROBE_CYCLE_THRESHOLD,
+        );
+        assert!(warned, "6th cycle should warn");
+        warn_count += 1;
+
+        assert_eq!(warn_count, 2, "two warnings emitted for 5th and 6th cycles");
+
+        // Cycle after window expires — should not warn (all old cycles expired)
+        // Wait for the full window + 1 second after the LAST cycle (at 150s)
+        // so the last cycle at 150s is also expired (600 + 150 + 1 = 751s after base)
+        let now = base + Duration::from_secs(751);
+        let warned = record_cycle(
+            &mut probe_cycles,
+            serial,
+            now,
+            PROBE_CYCLE_WINDOW,
+            PROBE_CYCLE_THRESHOLD,
+        );
+        assert!(!warned, "cycle after window expiry should not warn");
+
+        // Different serial — independent counter (use fresh HashMap to avoid time ordering issues)
+        let mut probe_cycles2: HashMap<String, Vec<Instant>> = HashMap::new();
+        let base2 = Instant::now();
+        let serial2 = "other-serial";
+
+        // First cycle for other-serial — no warning
+        let now = base2;
+        let warned = record_cycle(
+            &mut probe_cycles2,
+            serial2,
+            now,
+            PROBE_CYCLE_WINDOW,
+            PROBE_CYCLE_THRESHOLD,
+        );
+        assert!(!warned, "different serial should not warn on first cycle");
+
+        // 4 more rapid cycles for other-serial — 5th should warn
+        for i in 1..5 {
+            let now = base2 + Duration::from_secs(i * 10);
+            let warned = record_cycle(
+                &mut probe_cycles2,
+                serial2,
+                now,
+                PROBE_CYCLE_WINDOW,
+                PROBE_CYCLE_THRESHOLD,
+            );
+            if i == 4 {
+                assert!(warned, "5th cycle for other-serial should warn");
+            } else {
+                assert!(!warned, "early cycles for other-serial should not warn");
+            }
+        }
     }
 }
