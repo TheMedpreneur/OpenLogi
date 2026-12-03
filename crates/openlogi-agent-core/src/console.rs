@@ -455,6 +455,43 @@ impl ConsoleController {
         fanout
     }
 
+    /// Resolve a control's `live`/`lit` binding (`"<app>:<state-key>"`, or a bare
+    /// state key for the profile's own app) against the latest bridge snapshots.
+    ///
+    /// Bindings name one key of a bridge's reported state, so a tile can show
+    /// `playing` or `lighting_25d` as it changes. A binding whose bridge is not
+    /// connected, or that names a key the bridge never reported, reads as `None`:
+    /// the tile then keeps whatever it showed rather than claiming a state.
+    #[must_use]
+    pub fn live_state(&self, binding: Option<&str>) -> Option<String> {
+        let binding = binding?.trim();
+        if binding.is_empty() {
+            return None;
+        }
+        let (app, key) = binding
+            .split_once(':')
+            .map_or(("", binding), |(app, key)| (app, key));
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let guard = self.inner.lock().ok()?;
+        let app = if app.trim().is_empty() {
+            guard
+                .active_profile_idx
+                .and_then(|i| guard.profiles.get(i))
+                .and_then(|p| p.apps.first().cloned())
+                .unwrap_or_default()
+        } else {
+            normalize_app(app)
+        };
+        guard
+            .bridges
+            .get(&app)
+            .filter(|client| client.is_connected())
+            .and_then(|client| client.status().state.get(key).cloned())
+    }
+
     /// Translate a cross-device [`ConsoleStep`] into a native OpenLogi [`Action`] when applicable.
     #[must_use]
     pub fn step_to_openlogi_action(step: &ConsoleStep) -> Option<Action> {
@@ -1162,6 +1199,32 @@ mod tests {
         (ctrl, obs, tmp)
     }
 
+    /// [`controller_with_profile`] with the `prismforge` bridge pointed at a stub.
+    fn controller_with_bridges(
+        profile: &ConsoleProfile,
+        stub: &PrismforgeBridgeStub,
+    ) -> (ConsoleController, Arc<ObservableState>, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        ConsoleStore::new(tmp.path()).save(profile).unwrap();
+        let obs = Arc::new(ObservableState::new("0.9.0-test".into()));
+        let mut bridges = BTreeMap::new();
+        bridges.insert(
+            "prismforge".to_string(),
+            openlogi_core::config::ConsoleBridgeEndpoint {
+                port: stub.port,
+                ambient: true,
+            },
+        );
+        let cfg = ConsoleConfig {
+            profiles_dir: Some(tmp.path().to_string_lossy().to_string()),
+            bridges,
+            ..Default::default()
+        };
+        let ctrl = ConsoleController::new(cfg, Arc::clone(&obs));
+        ctrl.pin_profile(Some(profile.id.clone())).unwrap();
+        (ctrl, obs, tmp)
+    }
+
     #[test]
     fn cross_device_steps_map_to_native_openlogi_actions() {
         assert_eq!(
@@ -1301,5 +1364,169 @@ mod tests {
         );
 
         assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
+    }
+
+    /// A prismforge-shaped profile whose bridge reports the state its tiles bind to.
+    fn prismforge_profile() -> ConsoleProfile {
+        ConsoleProfile {
+            id: "prismforge".into(),
+            name: "PrismForge".into(),
+            apps: vec!["prismforge".into()],
+            home_workspace: 0,
+            workspaces: vec![openlogi_console::profile::WorkspaceDef {
+                name: "Director".into(),
+                cells: vec![
+                    ControlDef {
+                        label: "Play / Pause".into(),
+                        live: Some("prismforge:playing".into()),
+                        lit: Some("prismforge:playing".into()),
+                        steps: vec![ConsoleStep::Bridge {
+                            app: "prismforge".into(),
+                            op: "play_pause".into(),
+                            args: serde_json::json!({}),
+                            fallback: vec![ConsoleStep::Key {
+                                ctrl: false,
+                                alt: false,
+                                shift: false,
+                                meta: false,
+                                vk: 32,
+                                label: "Space".into(),
+                            }],
+                        }],
+                        ..Default::default()
+                    },
+                    ControlDef {
+                        label: "2.5D Light".into(),
+                        lit: Some("prismforge:lighting_25d".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn live_bindings_read_bridge_state_for_tile_lit_and_live() {
+        // A loopback stand-in for `PrismForgeBridgeServer`, on the port the
+        // controller's prismforge bridge is configured to dial.
+        let stub = PrismforgeBridgeStub::spawn();
+        let (ctrl, _obs, _tmp) = controller_with_bridges(&prismforge_profile(), &stub);
+        let runtime = test_action_runtime();
+
+        // No bridge ever connected: bindings resolve to nothing rather than a guess.
+        assert_eq!(ctrl.live_state(Some("prismforge:playing")), None);
+        assert_eq!(ctrl.live_state(Some("prismforge:lighting_25d")), None);
+        assert_eq!(ctrl.live_state(None), None);
+        assert_eq!(ctrl.live_state(Some("   ")), None);
+        assert_eq!(ctrl.live_state(Some("prismforge:")), None);
+
+        {
+            let mut guard = ctrl.inner.lock().unwrap();
+            let client = guard
+                .bridges
+                .get_mut("prismforge")
+                .expect("the prismforge bridge is configured by default");
+            client
+                .connect()
+                .expect("the stub bridge accepts a connection");
+            client
+                .send_op("play_pause", &serde_json::json!({}))
+                .expect("the stub bridge accepts an op");
+            client.poll_state();
+        }
+        let client = ctrl
+            .inner
+            .lock()
+            .unwrap()
+            .bridges
+            .get("prismforge")
+            .expect("the prismforge bridge is configured by default")
+            .status();
+        assert!(client.connected);
+        assert_eq!(
+            client.state.get("playing").map(String::as_str),
+            Some("false")
+        );
+
+        // `live`/`lit` now carry the reported state, and a bare key reads the
+        // active profile's own app.
+        assert_eq!(
+            ctrl.live_state(Some("prismforge:playing")).as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            ctrl.live_state(Some("playing")).as_deref(),
+            Some("false"),
+            "a bare state key resolves against the active profile's app"
+        );
+        assert_eq!(
+            ctrl.live_state(Some("prismforge:lighting_25d")).as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            ctrl.live_state(Some("prismforge:puppet_25d")).as_deref(),
+            Some("false")
+        );
+        assert_eq!(ctrl.live_state(Some("prismfield:needs_you")), None);
+
+        // The tile's bridge step reaches the same bridge, and the keystroke
+        // fallback stays intact for when it cannot.
+        ctrl.execute_steps(
+            &prismforge_profile().workspaces[0].cells[0].steps,
+            &runtime.dispatcher(),
+        );
+        assert_eq!(
+            ctrl.inner.lock().unwrap().last_action,
+            "prismforge: play_pause"
+        );
+    }
+
+    /// A loopback stand-in for `PrismForgeBridgeServer`: accepts one client, then
+    /// answers ops with the CT state snapshot the real bridge pushes.
+    struct PrismforgeBridgeStub {
+        port: u16,
+    }
+
+    impl PrismforgeBridgeStub {
+        fn spawn() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+            let port = listener.local_addr().expect("the bound port").port();
+            std::thread::Builder::new()
+                .name("prismforge-bridge-stub".into())
+                .spawn(move || {
+                    use std::io::{BufRead, BufReader, Write};
+
+                    let Ok((stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    let Ok(reader_stream) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut writer = stream;
+                    let state = serde_json::json!({
+                        "mode": "setup",
+                        "playing": false,
+                        "lighting_25d": true,
+                        "puppet_25d": false,
+                    });
+                    for line in BufReader::new(reader_stream).lines().map_while(Result::ok) {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let _ = writeln!(writer, "{{\"state\":{state}}}");
+                        let _ = writer.flush();
+                    }
+                })
+                .expect("the stub bridge thread starts");
+            Self { port }
+        }
+    }
+
+    impl Drop for PrismforgeBridgeStub {
+        fn drop(&mut self) {
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        }
     }
 }
