@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use openlogi_console::bridge::{AlertBuzzer, BridgeClient, BridgeEndpoint, load_or_create_token};
 use openlogi_console::commands::VibratePattern;
 use openlogi_console::discovery::ConsoleModel;
-use openlogi_console::models::descriptor_for;
+use openlogi_console::models::{button_name, descriptor_for};
 use openlogi_console::profile::{ConsoleProfile, ConsoleStep, ConsoleStore, normalize_app};
 use openlogi_core::app::ForegroundApp;
 use openlogi_core::binding::Action;
@@ -829,7 +829,11 @@ impl ConsoleController {
                         index: usize::from(control),
                         how: "press".into(),
                     });
-                    let key_id = control.to_string();
+                    // Round-button bindings are keyed by name in real profiles
+                    // (`[buttons.fn-left]`); legacy profiles key them by the numeric
+                    // control index, so try the name first and fall back to that.
+                    let numeric = control.to_string();
+                    let key_id = button_name(control).unwrap_or(&numeric);
                     let steps = self
                         .inner
                         .lock()
@@ -838,9 +842,11 @@ impl ConsoleController {
                         .and_then(|g| {
                             let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
                             let ws = p.workspaces.get(g.workspace);
-                            ws.and_then(|w| w.buttons.get(&key_id))
-                                .or_else(|| p.buttons.get(&key_id))
-                                .map(|b| b.steps.clone())
+                            ws.and_then(|w| {
+                                w.buttons.get(key_id).or_else(|| w.buttons.get(&numeric))
+                            })
+                            .or_else(|| p.buttons.get(key_id).or_else(|| p.buttons.get(&numeric)))
+                            .map(|b| b.steps.clone())
                         })
                         .unwrap_or_default();
                     self.execute_steps(&steps, dispatcher);
@@ -1088,6 +1094,73 @@ fn legacy_ct_studio_profiles_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openlogi_console::profile::ControlDef;
+
+    /// A dispatcher whose button worker runs but whose actions go nowhere.
+    fn test_action_runtime() -> crate::runtime::ActionRuntime {
+        let (_signal, device_io) = openlogi_hid::device_io_channel();
+        let (requests, _received) = tokio::sync::mpsc::unbounded_channel();
+        crate::runtime::ActionRuntime::new(
+            Arc::default(),
+            Arc::default(),
+            crate::hardware::DeviceAccess {
+                channel: openlogi_hid::CaptureChannelSlot::default(),
+                registry: openlogi_hid::ChannelRegistry::default(),
+                receiver_access: crate::receiver_access::ReceiverAccess::default(),
+                device_io,
+                transport_turns: crate::hardware::TransportTurns::default(),
+            },
+            requests,
+        )
+        .expect("the button worker must start")
+    }
+
+    /// A two-workspace profile whose round buttons live at profile or workspace level.
+    fn round_button_profile(
+        profile_buttons: BTreeMap<String, ControlDef>,
+        workspace_buttons: BTreeMap<String, ControlDef>,
+    ) -> ConsoleProfile {
+        ConsoleProfile {
+            id: "round-fn".into(),
+            name: "Round Fn".into(),
+            home_workspace: 0,
+            workspaces: vec![
+                openlogi_console::profile::WorkspaceDef {
+                    name: "One".into(),
+                    buttons: workspace_buttons,
+                    ..Default::default()
+                },
+                openlogi_console::profile::WorkspaceDef {
+                    name: "Two".into(),
+                    ..Default::default()
+                },
+            ],
+            buttons: profile_buttons,
+            ..Default::default()
+        }
+    }
+
+    fn control_with_steps(steps: Vec<ConsoleStep>) -> ControlDef {
+        ControlDef {
+            steps,
+            ..Default::default()
+        }
+    }
+
+    fn controller_with_profile(
+        profile: &ConsoleProfile,
+    ) -> (ConsoleController, Arc<ObservableState>, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        ConsoleStore::new(tmp.path()).save(profile).unwrap();
+        let obs = Arc::new(ObservableState::new("0.9.0-test".into()));
+        let cfg = ConsoleConfig {
+            profiles_dir: Some(tmp.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let ctrl = ConsoleController::new(cfg, Arc::clone(&obs));
+        ctrl.pin_profile(Some(profile.id.clone())).unwrap();
+        (ctrl, obs, tmp)
+    }
 
     #[test]
     fn cross_device_steps_map_to_native_openlogi_actions() {
@@ -1179,5 +1252,54 @@ mod tests {
             how: "press".into(),
         });
         assert_eq!(obs.snapshot().consoles[0].input_seq, 1);
+    }
+
+    #[test]
+    fn round_button_press_resolves_the_named_binding() {
+        let mut buttons = BTreeMap::new();
+        buttons.insert(
+            "fn-left".into(),
+            control_with_steps(vec![ConsoleStep::Workspace {
+                target: "next".into(),
+            }]),
+        );
+        let (ctrl, obs, _tmp) =
+            controller_with_profile(&round_button_profile(buttons, BTreeMap::new()));
+        let runtime = test_action_runtime();
+
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::Press {
+                control: 0x14,
+                down: true,
+            },
+            &runtime.dispatcher(),
+        );
+
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "Two");
+    }
+
+    #[test]
+    fn round_button_press_falls_back_to_the_numeric_key() {
+        let mut buttons = BTreeMap::new();
+        buttons.insert(
+            "20".into(),
+            control_with_steps(vec![ConsoleStep::Workspace {
+                target: "next".into(),
+            }]),
+        );
+        let (ctrl, _obs, _tmp) =
+            controller_with_profile(&round_button_profile(BTreeMap::new(), buttons));
+        let runtime = test_action_runtime();
+
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::Press {
+                control: 0x14,
+                down: true,
+            },
+            &runtime.dispatcher(),
+        );
+
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
     }
 }

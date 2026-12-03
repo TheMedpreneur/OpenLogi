@@ -87,6 +87,37 @@ impl ConsoleDescriptor {
     }
 }
 
+/// Round-button names by control index (`0x0F..=0x1A`).
+///
+/// The one table both [`ct_v2`] and [`button_name`] read, so the descriptor and the
+/// runtime's name→control resolution can never drift apart.
+const ROUND_BUTTONS: [(u8, &str); 12] = [
+    (0x0F, "home"),
+    (0x10, "undo"),
+    (0x11, "keyboard"),
+    (0x12, "return"),
+    (0x13, "save"),
+    (0x14, "fn-left"),
+    (0x15, "up"),
+    (0x16, "left"),
+    (0x17, "fn-right"),
+    (0x18, "down"),
+    (0x19, "right"),
+    (0x1A, "blank"),
+];
+
+/// Resolve the profile binding name for a round-button control index.
+///
+/// Real profiles key these bindings by name (`[buttons.fn-left]`); legacy profiles key
+/// them by the numeric index, which callers keep as a fallback.
+#[must_use]
+pub fn button_name(control: u8) -> Option<&'static str> {
+    ROUND_BUTTONS
+        .iter()
+        .find(|(index, _)| *index == control)
+        .map(|(_, name)| *name)
+}
+
 /// Convert an RGB888 pixel slice into RGB565 with the given byte order.
 pub fn rgb888_to_rgb565(rgb: &[u8], endian: PixelEndian) -> Result<Vec<u8>, CommandError> {
     if !rgb.len().is_multiple_of(3) {
@@ -143,20 +174,7 @@ pub fn ct_v2() -> ConsoleDescriptor {
             index: 0x04 + i,
         });
     }
-    for (id, index) in [
-        ("home", 0x0F),
-        ("undo", 0x10),
-        ("keyboard", 0x11),
-        ("return", 0x12),
-        ("save", 0x13),
-        ("fn-left", 0x14),
-        ("up", 0x15),
-        ("left", 0x16),
-        ("fn-right", 0x17),
-        ("down", 0x18),
-        ("right", 0x19),
-        ("blank", 0x1A),
-    ] {
+    for (index, id) in ROUND_BUTTONS {
         controls.push(Control::RgbButton { id, index });
     }
     for y in 0..3u16 {
@@ -402,6 +420,44 @@ mod tests {
         let mx_caps = descriptor_for(ConsoleModel::MxCreativeConsole).capabilities();
         assert_eq!((mx_caps.grid_cols, mx_caps.grid_rows), (3, 3));
         assert_eq!(mx_caps.encoders, 2);
+    }
+
+    #[test]
+    fn button_name_covers_every_round_button_and_rejects_other_controls() {
+        let expected = [
+            (0x0F, "home"),
+            (0x10, "undo"),
+            (0x11, "keyboard"),
+            (0x12, "return"),
+            (0x13, "save"),
+            (0x14, "fn-left"),
+            (0x15, "up"),
+            (0x16, "left"),
+            (0x17, "fn-right"),
+            (0x18, "down"),
+            (0x19, "right"),
+            (0x1A, "blank"),
+        ];
+        for (control, name) in expected {
+            assert_eq!(button_name(control), Some(name), "control {control:#04x}");
+        }
+        for control in 0x00..=0x0E {
+            assert_eq!(button_name(control), None, "control {control:#04x}");
+        }
+        for control in 0x1B..=u8::MAX {
+            assert_eq!(button_name(control), None, "control {control:#04x}");
+        }
+
+        // The descriptor and the resolver read the same table.
+        let from_descriptor: Vec<_> = ct_v2()
+            .controls
+            .iter()
+            .filter_map(|ctrl| match ctrl {
+                Control::RgbButton { id, index } if *index >= 0x0F => Some((*index, *id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(from_descriptor, expected.to_vec());
     }
 
     #[test]
