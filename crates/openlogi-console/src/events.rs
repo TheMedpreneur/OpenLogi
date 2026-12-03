@@ -28,7 +28,25 @@ pub enum DeviceEvent {
         y: u16,
         id: u8,
     },
+    /// Capacitive touch strip event (top edge of main display on Loupedeck CT).
+    ///
+    /// The CT does not emit a distinct event header for the strip; it reports touches
+    /// on the main display (headers 0x4D/0x6D) with Y coordinates in the top ~40px band.
+    /// This variant is emitted by `DeviceEvent::parse` when a grid touch has
+    /// `y < STRIP_Y_THRESHOLD`. The threshold matches the CT's physical strip height
+    /// (approximately 40px of the 260px main display height).
+    TouchStrip {
+        phase: TouchPhase,
+        x: u16,
+        id: u8,
+    },
 }
+
+/// Y-coordinate threshold (exclusive) below which a main-display touch is classified
+/// as a touch-strip touch. The Loupedeck CT main display is 260px tall; the top
+/// capacitive strip occupies roughly the first 40px. Touches with `y < 40` are
+/// treated as strip interactions.
+const STRIP_Y_THRESHOLD: u16 = 40;
 
 /// Errors when parsing an unsolicited device frame (`transaction == 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -67,17 +85,27 @@ impl DeviceEvent {
                 if payload.len() < 6 {
                     return Err(EventParseError::PayloadTooShort);
                 }
-                Ok(Self::Touch {
-                    phase: if header == 0x4D {
-                        TouchPhase::Move
-                    } else {
-                        TouchPhase::End
-                    },
-                    wheel: false,
-                    x: u16::from_be_bytes([payload[1], payload[2]]),
-                    y: u16::from_be_bytes([payload[3], payload[4]]),
-                    id: payload[5],
-                })
+                let x = u16::from_be_bytes([payload[1], payload[2]]);
+                let y = u16::from_be_bytes([payload[3], payload[4]]);
+                let id = payload[5];
+                let phase = if header == 0x4D {
+                    TouchPhase::Move
+                } else {
+                    TouchPhase::End
+                };
+                // Heuristic: the CT does not emit a dedicated strip header; touches in the
+                // top STRIP_Y_THRESHOLD pixels of the main display are classified as strip.
+                if y < STRIP_Y_THRESHOLD {
+                    Ok(Self::TouchStrip { phase, x, id })
+                } else {
+                    Ok(Self::Touch {
+                        phase,
+                        wheel: false,
+                        x,
+                        y,
+                        id,
+                    })
+                }
             }
             0x52 | 0x72 => {
                 if payload.len() < 6 {
@@ -141,6 +169,61 @@ mod tests {
                 phase: TouchPhase::End,
                 wheel: true,
                 ..
+            }
+        ));
+    }
+
+    #[test]
+    fn touch_strip_parses_when_y_below_threshold() {
+        // y = 0x0020 = 32 (< 40) -> strip
+        let payload = [0x00, 0x01, 0x2C, 0x00, 0x20, 0x05];
+        assert_eq!(
+            DeviceEvent::parse(0x4D, &payload).unwrap(),
+            DeviceEvent::TouchStrip {
+                phase: TouchPhase::Move,
+                x: 300,
+                id: 5,
+            }
+        );
+        // y = 0x0020 = 32, header 0x6D (End) -> strip End
+        assert_eq!(
+            DeviceEvent::parse(0x6D, &payload).unwrap(),
+            DeviceEvent::TouchStrip {
+                phase: TouchPhase::End,
+                x: 300,
+                id: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn touch_strip_y_at_threshold_is_regular_touch() {
+        // y = 0x0028 = 40 (== threshold) -> regular grid touch
+        let payload = [0x00, 0x01, 0x2C, 0x00, 0x28, 0x05];
+        assert!(matches!(
+            DeviceEvent::parse(0x4D, &payload).unwrap(),
+            DeviceEvent::Touch {
+                phase: TouchPhase::Move,
+                wheel: false,
+                x: 300,
+                y: 40,
+                id: 5,
+            }
+        ));
+    }
+
+    #[test]
+    fn touch_strip_y_above_threshold_is_regular_touch() {
+        // y = 0x005A = 90 (> 40) -> regular grid touch
+        let payload = [0x00, 0x01, 0x2C, 0x00, 0x5A, 0x03];
+        assert!(matches!(
+            DeviceEvent::parse(0x4D, &payload).unwrap(),
+            DeviceEvent::Touch {
+                phase: TouchPhase::Move,
+                wheel: false,
+                x: 300,
+                y: 90,
+                id: 3,
             }
         ));
     }

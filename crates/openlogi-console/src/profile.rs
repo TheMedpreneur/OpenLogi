@@ -116,6 +116,28 @@ pub struct DialDef {
     pub accel: Option<bool>,
 }
 
+/// Capacitive touch strip (top edge of main display on Loupedeck CT).
+/// Configured at the workspace level; when unconfigured, strip touches are no-op.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TouchStripDef {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<ConsoleStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lit: Option<String>,
+    #[serde(default)]
+    pub toggle: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_steps: Vec<ConsoleStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub long: Vec<ConsoleStep>,
+}
+
 /// One workspace (page) of controls on a console.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceDef {
@@ -126,6 +148,8 @@ pub struct WorkspaceDef {
     pub knobs: Vec<DialDef>,
     #[serde(default)]
     pub wheel: DialDef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip: Option<TouchStripDef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buttons: BTreeMap<String, ControlDef>,
 }
@@ -457,6 +481,7 @@ fn parse_legacy_workspace(v: &serde_json::Value) -> WorkspaceDef {
         cells,
         knobs,
         wheel,
+        strip: None,
         buttons,
     }
 }

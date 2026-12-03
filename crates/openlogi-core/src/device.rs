@@ -141,6 +141,8 @@ pub struct ConsoleCapabilities {
     pub encoders: u8,
     /// Whether the console includes a central touch wheel display.
     pub has_wheel: bool,
+    /// Whether the console includes a capacitive touch strip (top of main display).
+    pub has_touch_strip: bool,
     /// Number of physical RGB buttons.
     pub rgb_buttons: u8,
     /// Whether the console supports programmable haptic feedback.

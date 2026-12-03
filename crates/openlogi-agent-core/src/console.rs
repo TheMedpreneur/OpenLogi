@@ -830,17 +830,43 @@ impl ConsoleController {
         dispatcher: &crate::runtime::ActionDispatcher,
     ) {
         use openlogi_console::events::{DeviceEvent, TouchPhase};
+        use openlogi_console::models::page_button_name;
 
         match *event {
             DeviceEvent::Press { control, down: true } => {
                 if (0x07..=0x0E).contains(&control) {
+                    // Page buttons (0x07..=0x0E): check for profile/workspace override first.
+                    // Profile-level bindings use keys "page-1".."page-8" in [buttons] or workspace [buttons].
+                    // If no override is configured, fall back to default workspace switch.
                     let page = usize::from(control - 0x07);
-                    let _ = self.set_workspace(page);
-                    self.record_input(ConsoleInputEvent {
-                        kind: "page".into(),
-                        index: page,
-                        how: "press".into(),
-                    });
+                    let page_name = page_button_name(control).map(str::to_string).unwrap_or_else(|| format!("page-{}", page + 1));
+                    let steps = self
+                        .inner
+                        .lock()
+                        .ok()
+                        .filter(|g| g.keys_live)
+                        .and_then(|g| {
+                            let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
+                            let ws = p.workspaces.get(g.workspace);
+                            ws.and_then(|w| w.buttons.get(&page_name))
+                                .or_else(|| p.buttons.get(&page_name))
+                                .map(|b| b.steps.clone())
+                        });
+                    if let Some(steps) = steps {
+                        self.record_input(ConsoleInputEvent {
+                            kind: "page".into(),
+                            index: page,
+                            how: "press".into(),
+                        });
+                        self.execute_steps(&steps, dispatcher);
+                    } else {
+                        let _ = self.set_workspace(page);
+                        self.record_input(ConsoleInputEvent {
+                            kind: "page".into(),
+                            index: page,
+                            how: "press".into(),
+                        });
+                    }
                 } else if (1..=6).contains(&control) {
                     let idx = usize::from(control - 1);
                     self.record_input(ConsoleInputEvent {
@@ -971,6 +997,29 @@ impl ConsoleController {
                     .unwrap_or_default();
                 self.execute_steps(&steps, dispatcher);
             }
+            DeviceEvent::TouchStrip {
+                phase: TouchPhase::End,
+                x,
+                ..
+            } => {
+                self.record_input(ConsoleInputEvent {
+                    kind: "strip".into(),
+                    index: usize::from(x / 90).min(3),
+                    how: "press".into(),
+                });
+                let steps: Vec<ConsoleStep> = self
+                    .inner
+                    .lock()
+                    .ok()
+                    .filter(|g| g.keys_live)
+                    .and_then(|g| {
+                        let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
+                        let ws = p.workspaces.get(g.workspace)?;
+                        ws.strip.as_ref().map(|s| s.steps.clone())
+                    })
+                    .unwrap_or_default();
+                self.execute_steps(&steps, dispatcher);
+            }
             _ => {}
         }
     }
@@ -1017,6 +1066,7 @@ impl ConsoleController {
                     side_strips: caps.side_strips,
                     encoders: caps.encoders,
                     has_wheel: caps.has_wheel,
+                    has_touch_strip: caps.has_touch_strip,
                     rgb_buttons: caps.rgb_buttons,
                     haptics: caps.haptics,
                 },
@@ -1528,5 +1578,178 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
         }
+    }
+
+    /// Helper to create a profile with a touch strip binding.
+    fn touch_strip_profile() -> ConsoleProfile {
+        ConsoleProfile {
+            id: "strip-test".into(),
+            name: "Strip Test".into(),
+            home_workspace: 0,
+            workspaces: vec![
+                openlogi_console::profile::WorkspaceDef {
+                    name: "One".into(),
+                    strip: Some(openlogi_console::profile::TouchStripDef {
+                        label: "Strip".into(),
+                        steps: vec![ConsoleStep::Workspace {
+                            target: "next".into(),
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                openlogi_console::profile::WorkspaceDef {
+                    name: "Two".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Helper to create a profile with page button overrides.
+    fn page_button_override_profile() -> ConsoleProfile {
+        ConsoleProfile {
+            id: "page-btn-test".into(),
+            name: "Page Button Test".into(),
+            home_workspace: 0,
+            workspaces: vec![
+                openlogi_console::profile::WorkspaceDef {
+                    name: "One".into(),
+                    buttons: {
+                        let mut b = BTreeMap::new();
+                        b.insert(
+                            "page-1".into(),
+                            control_with_steps(vec![ConsoleStep::Workspace {
+                                target: "home".into(),
+                            }]),
+                        );
+                        b
+                    },
+                    ..Default::default()
+                },
+                openlogi_console::profile::WorkspaceDef {
+                    name: "Two".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn touch_strip_press_dispatches_configured_steps() {
+        let (ctrl, obs, _tmp) = controller_with_profile(&touch_strip_profile());
+        let runtime = test_action_runtime();
+
+        // Touch strip at x=100 (page 1) triggers the configured workspace switch
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::TouchStrip {
+                phase: openlogi_console::events::TouchPhase::End,
+                x: 100,
+                id: 1,
+            },
+            &runtime.dispatcher(),
+        );
+
+        // Workspace should have switched from 0 to 1
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "Two");
+    }
+
+    #[test]
+    fn touch_strip_noop_when_unconfigured() {
+        let profile = ConsoleProfile {
+            id: "no-strip".into(),
+            name: "No Strip".into(),
+            home_workspace: 0,
+            workspaces: vec![openlogi_console::profile::WorkspaceDef {
+                name: "Main".into(),
+                strip: None, // No strip configured
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+        let runtime = test_action_runtime();
+        let initial_workspace = ctrl.inner.lock().unwrap().workspace;
+
+        // Touch strip press with no configuration should be a no-op
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::TouchStrip {
+                phase: openlogi_console::events::TouchPhase::End,
+                x: 100,
+                id: 1,
+            },
+            &runtime.dispatcher(),
+        );
+
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, initial_workspace);
+    }
+
+    #[test]
+    fn page_button_override_precedence_over_default_workspace_switch() {
+        let (ctrl, obs, _tmp) = controller_with_profile(&page_button_override_profile());
+        let runtime = test_action_runtime();
+
+        // Start on workspace 1 (index 1)
+        ctrl.set_workspace(1).unwrap();
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "Two");
+
+        // Press page-1 (control 0x07) which has an override to go to "home" (workspace 0)
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::Press {
+                control: 0x07,
+                down: true,
+            },
+            &runtime.dispatcher(),
+        );
+
+        // Override should win: workspace goes to 0 (home), not stay at 1
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 0);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "One");
+    }
+
+    #[test]
+    fn page_button_falls_back_to_default_when_no_override() {
+        let profile = ConsoleProfile {
+            id: "page-btn-fallback".into(),
+            name: "Page Button Fallback".into(),
+            home_workspace: 0,
+            workspaces: vec![
+                openlogi_console::profile::WorkspaceDef {
+                    name: "One".into(),
+                    ..Default::default()
+                },
+                openlogi_console::profile::WorkspaceDef {
+                    name: "Two".into(),
+                    ..Default::default()
+                },
+                openlogi_console::profile::WorkspaceDef {
+                    name: "Three".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (ctrl, obs, _tmp) = controller_with_profile(&profile);
+        let runtime = test_action_runtime();
+
+        // Start on workspace 0
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 0);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "One");
+
+        // Press page-2 (control 0x08) with no override -> default workspace switch to index 1
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::Press {
+                control: 0x08,
+                down: true,
+            },
+            &runtime.dispatcher(),
+        );
+
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "Two");
     }
 }
