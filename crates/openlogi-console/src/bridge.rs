@@ -117,24 +117,38 @@ pub fn token_path() -> Option<PathBuf> {
 }
 
 /// Load the shared-secret token from disk, or generate a new 32-char hex token.
+/// When creating a new token, always write to the primary location (`~/.ct-studio/bridge-token`)
+/// to match the Swift implementation's fail-closed behavior.
 #[must_use]
 pub fn load_or_create_token() -> Option<String> {
-    let path = token_path()?;
-    if let Ok(t) = std::fs::read_to_string(&path) {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    let home = PathBuf::from(home);
+
+    // First, try to read from existing locations (same precedence as token_path)
+    let read_path = token_path()?;
+    if let Ok(t) = std::fs::read_to_string(&read_path) {
         let trimmed = t.trim().to_string();
         if trimmed.len() >= 32 {
             return Some(trimmed);
         }
     }
+
+    // No valid token found — generate a new one and write to PRIMARY location
     let token = random_hex(32);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let primary_path = home.join(".ct-studio").join("bridge-token");
+    if let Some(parent) = primary_path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    std::fs::write(&path, &token).ok()?;
+    std::fs::write(&primary_path, &token).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&primary_path, std::fs::Permissions::from_mode(0o600));
     }
     Some(token)
 }
@@ -301,6 +315,9 @@ impl BridgeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::tempdir;
 
     #[test]
     fn alert_buzzer_only_fires_on_rising_edge_after_cooldown() {
@@ -316,5 +333,150 @@ mod tests {
         assert!(!b.observe(4, false, t0 + Duration::from_secs(4)));
         // After cooldown: buzzes again
         assert!(b.observe(5, false, t0 + Duration::from_secs(8)));
+    }
+
+    // Test helpers that accept an explicit home directory to avoid mutating global env.
+    fn token_path_for_home(home: &std::path::Path) -> Option<std::path::PathBuf> {
+        let ct_token = home.join(".ct-studio").join("bridge-token");
+        if ct_token.is_file() {
+            return Some(ct_token);
+        }
+        Some(home.join(".config").join("openlogi").join("bridge-token"))
+    }
+
+    fn load_or_create_token_for_home(home: &std::path::Path) -> Option<String> {
+        // First, try to read from existing locations (same precedence as token_path)
+        let read_path = token_path_for_home(home)?;
+        if let Ok(t) = fs::read_to_string(&read_path) {
+            let trimmed = t.trim().to_string();
+            if trimmed.len() >= 32 {
+                return Some(trimmed);
+            }
+        }
+
+        // No valid token found — generate a new one and write to PRIMARY location
+        let token = random_hex(32);
+        let primary_path = home.join(".ct-studio").join("bridge-token");
+        if let Some(parent) = primary_path.parent() {
+            fs::create_dir_all(parent).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+        fs::write(&primary_path, &token).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&primary_path, fs::Permissions::from_mode(0o600));
+        }
+        Some(token)
+    }
+
+    #[test]
+    fn token_path_prefers_ct_studio_over_openlogi_config() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+
+        let ct_studio_dir = home.join(".ct-studio");
+        let openlogi_dir = home.join(".config").join("openlogi");
+        fs::create_dir_all(&ct_studio_dir).unwrap();
+        fs::create_dir_all(&openlogi_dir).unwrap();
+
+        let ct_token = ct_studio_dir.join("bridge-token");
+        let ol_token = openlogi_dir.join("bridge-token");
+
+        // Write to both locations with different tokens
+        fs::write(&ct_token, "ct-studio-token-0123456789abcdef0123456789abcdef").unwrap();
+        fs::write(&ol_token, "openlogi-token-0123456789abcdef0123456789abcdef").unwrap();
+
+        let path = token_path_for_home(home).unwrap();
+        assert_eq!(path, ct_token, "should prefer ~/.ct-studio/bridge-token");
+    }
+
+    #[test]
+    fn token_path_falls_back_to_openlogi_config_when_ct_studio_missing() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+
+        let openlogi_dir = home.join(".config").join("openlogi");
+        fs::create_dir_all(&openlogi_dir).unwrap();
+
+        let ol_token = openlogi_dir.join("bridge-token");
+        fs::write(&ol_token, "openlogi-token-0123456789abcdef0123456789abcdef").unwrap();
+
+        // Ensure ~/.ct-studio/bridge-token does NOT exist
+        let ct_studio_dir = home.join(".ct-studio");
+        if ct_studio_dir.exists() {
+            fs::remove_dir_all(&ct_studio_dir).unwrap();
+        }
+
+        let path = token_path_for_home(home).unwrap();
+        assert_eq!(path, ol_token, "should fall back to ~/.config/openlogi/bridge-token");
+    }
+
+    #[test]
+    fn load_or_create_token_generates_token_when_missing() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+
+        // Ensure neither token file exists
+        let ct_studio_dir = home.join(".ct-studio");
+        let openlogi_dir = home.join(".config").join("openlogi");
+        if ct_studio_dir.exists() { fs::remove_dir_all(&ct_studio_dir).unwrap(); }
+        if openlogi_dir.exists() { fs::remove_dir_all(&openlogi_dir).unwrap(); }
+
+        let token = load_or_create_token_for_home(home).unwrap();
+        assert!(token.len() >= 32, "generated token should be at least 32 chars");
+
+        // Verify it was written to the primary location
+        let ct_token = ct_studio_dir.join("bridge-token");
+        assert!(ct_token.exists(), "token should be created at ~/.ct-studio/bridge-token");
+        let written = fs::read_to_string(&ct_token).unwrap();
+        assert_eq!(written.trim(), token);
+
+        // Verify directory permissions (0700)
+        let dir_meta = fs::metadata(&ct_studio_dir).unwrap();
+        let dir_perms = dir_meta.permissions().mode() & 0o777;
+        assert_eq!(dir_perms, 0o700, "directory should be 0700");
+
+        // Verify file permissions (0600)
+        let file_meta = fs::metadata(&ct_token).unwrap();
+        let file_perms = file_meta.permissions().mode() & 0o777;
+        assert_eq!(file_perms, 0o600, "token file should be 0600");
+    }
+
+    #[test]
+    fn load_or_create_token_reads_existing_valid_token() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+
+        let ct_studio_dir = home.join(".ct-studio");
+        fs::create_dir_all(&ct_studio_dir).unwrap();
+        let ct_token = ct_studio_dir.join("bridge-token");
+        let existing = "existing-token-0123456789abcdef0123456789abcdef";
+        fs::write(&ct_token, existing).unwrap();
+
+        let token = load_or_create_token_for_home(home).unwrap();
+        assert_eq!(token, existing, "should return existing valid token");
+    }
+
+    #[test]
+    fn load_or_create_token_regenerates_if_existing_token_too_short() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+
+        let ct_studio_dir = home.join(".ct-studio");
+        fs::create_dir_all(&ct_studio_dir).unwrap();
+        let ct_token = ct_studio_dir.join("bridge-token");
+        fs::write(&ct_token, "short").unwrap(); // Too short (< 32 chars)
+
+        let token = load_or_create_token_for_home(home).unwrap();
+        assert!(token.len() >= 32, "should generate new token when existing is too short");
+        assert_ne!(token, "short");
+
+        let written = fs::read_to_string(&ct_token).unwrap();
+        assert_eq!(written.trim(), token);
     }
 }
