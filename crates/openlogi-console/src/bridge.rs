@@ -113,7 +113,12 @@ pub fn token_path() -> Option<PathBuf> {
     if ct_token.is_file() {
         return Some(ct_token);
     }
-    Some(PathBuf::from(home).join(".config").join("openlogi").join("bridge-token"))
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("openlogi")
+            .join("bridge-token"),
+    )
 }
 
 /// Load the shared-secret token from disk, or generate a new 32-char hex token.
@@ -388,7 +393,11 @@ mod tests {
         let ol_token = openlogi_dir.join("bridge-token");
 
         // Write to both locations with different tokens
-        fs::write(&ct_token, "ct-studio-token-0123456789abcdef0123456789abcdef").unwrap();
+        fs::write(
+            &ct_token,
+            "ct-studio-token-0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
         fs::write(&ol_token, "openlogi-token-0123456789abcdef0123456789abcdef").unwrap();
 
         let path = token_path_for_home(home).unwrap();
@@ -413,7 +422,10 @@ mod tests {
         }
 
         let path = token_path_for_home(home).unwrap();
-        assert_eq!(path, ol_token, "should fall back to ~/.config/openlogi/bridge-token");
+        assert_eq!(
+            path, ol_token,
+            "should fall back to ~/.config/openlogi/bridge-token"
+        );
     }
 
     #[test]
@@ -424,15 +436,25 @@ mod tests {
         // Ensure neither token file exists
         let ct_studio_dir = home.join(".ct-studio");
         let openlogi_dir = home.join(".config").join("openlogi");
-        if ct_studio_dir.exists() { fs::remove_dir_all(&ct_studio_dir).unwrap(); }
-        if openlogi_dir.exists() { fs::remove_dir_all(&openlogi_dir).unwrap(); }
+        if ct_studio_dir.exists() {
+            fs::remove_dir_all(&ct_studio_dir).unwrap();
+        }
+        if openlogi_dir.exists() {
+            fs::remove_dir_all(&openlogi_dir).unwrap();
+        }
 
         let token = load_or_create_token_for_home(home).unwrap();
-        assert!(token.len() >= 32, "generated token should be at least 32 chars");
+        assert!(
+            token.len() >= 32,
+            "generated token should be at least 32 chars"
+        );
 
         // Verify it was written to the primary location
         let ct_token = ct_studio_dir.join("bridge-token");
-        assert!(ct_token.exists(), "token should be created at ~/.ct-studio/bridge-token");
+        assert!(
+            ct_token.exists(),
+            "token should be created at ~/.ct-studio/bridge-token"
+        );
         let written = fs::read_to_string(&ct_token).unwrap();
         assert_eq!(written.trim(), token);
 
@@ -473,7 +495,10 @@ mod tests {
         fs::write(&ct_token, "short").unwrap(); // Too short (< 32 chars)
 
         let token = load_or_create_token_for_home(home).unwrap();
-        assert!(token.len() >= 32, "should generate new token when existing is too short");
+        assert!(
+            token.len() >= 32,
+            "should generate new token when existing is too short"
+        );
         assert_ne!(token, "short");
 
         let written = fs::read_to_string(&ct_token).unwrap();

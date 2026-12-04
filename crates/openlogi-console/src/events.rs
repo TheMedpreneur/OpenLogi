@@ -35,11 +35,7 @@ pub enum DeviceEvent {
     /// This variant is emitted by `DeviceEvent::parse` when a grid touch has
     /// `y < STRIP_Y_THRESHOLD`. The threshold matches the CT's physical strip height
     /// (approximately 40px of the 260px main display height).
-    TouchStrip {
-        phase: TouchPhase,
-        x: u16,
-        id: u8,
-    },
+    TouchStrip { phase: TouchPhase, x: u16, id: u8 },
 }
 
 /// Y-coordinate threshold (exclusive) below which a main-display touch is classified

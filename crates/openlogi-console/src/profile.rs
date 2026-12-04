@@ -246,7 +246,10 @@ impl ConsoleStore {
     /// Resolve the on-disk path of a face PNG for a profile, if valid and present.
     #[must_use]
     pub fn face_path(&self, profile_id: &str, face_name: &str) -> Option<PathBuf> {
-        if validate_id(profile_id).is_err() || face_name.contains(['/', '\\']) || face_name.is_empty() {
+        if validate_id(profile_id).is_err()
+            || face_name.contains(['/', '\\'])
+            || face_name.is_empty()
+        {
             return None;
         }
         let path = self.root.join(profile_id).join("faces").join(face_name);
@@ -261,7 +264,11 @@ impl ConsoleStore {
     }
 
     /// Save raw PNG bytes as a content-hashed face file (`f-<12hex>.png`) under `<root>/<id>/faces/`.
-    pub fn save_face_png(&self, profile_id: &str, png_bytes: &[u8]) -> Result<String, ProfileError> {
+    pub fn save_face_png(
+        &self,
+        profile_id: &str,
+        png_bytes: &[u8],
+    ) -> Result<String, ProfileError> {
         use sha2::{Digest, Sha256};
 
         validate_id(profile_id)?;
@@ -466,10 +473,7 @@ fn parse_legacy_workspace(v: &serde_json::Value) -> WorkspaceDef {
         .and_then(|k| k.as_array())
         .map(|arr| arr.iter().map(parse_legacy_dial).collect())
         .unwrap_or_default();
-    let wheel = v
-        .get("wheel")
-        .map(parse_legacy_dial)
-        .unwrap_or_default();
+    let wheel = v.get("wheel").map(parse_legacy_dial).unwrap_or_default();
     let mut buttons = BTreeMap::new();
     if let Some(obj) = v.get("buttons").and_then(|b| b.as_object()) {
         for (k, val) in obj {
@@ -493,10 +497,19 @@ fn parse_legacy_control(v: &serde_json::Value) -> ControlDef {
             .and_then(|s| s.as_str())
             .unwrap_or_default()
             .to_string(),
-        face: v.get("face").and_then(|s| s.as_str()).map(ToString::to_string),
+        face: v
+            .get("face")
+            .and_then(|s| s.as_str())
+            .map(ToString::to_string),
         steps: parse_legacy_steps(v.get("steps")),
-        live: v.get("live").and_then(|s| s.as_str()).map(ToString::to_string),
-        lit: v.get("lit").and_then(|s| s.as_str()).map(ToString::to_string),
+        live: v
+            .get("live")
+            .and_then(|s| s.as_str())
+            .map(ToString::to_string),
+        lit: v
+            .get("lit")
+            .and_then(|s| s.as_str())
+            .map(ToString::to_string),
         toggle: v
             .get("toggle")
             .and_then(serde_json::Value::as_bool)
@@ -513,12 +526,21 @@ fn parse_legacy_dial(v: &serde_json::Value) -> DialDef {
             .and_then(|s| s.as_str())
             .unwrap_or_default()
             .to_string(),
-        face: v.get("face").and_then(|s| s.as_str()).map(ToString::to_string),
+        face: v
+            .get("face")
+            .and_then(|s| s.as_str())
+            .map(ToString::to_string),
         press: parse_legacy_steps(v.get("press")),
         left: parse_legacy_steps(v.get("left")),
         right: parse_legacy_steps(v.get("right")),
-        live: v.get("live").and_then(|s| s.as_str()).map(ToString::to_string),
-        lit: v.get("lit").and_then(|s| s.as_str()).map(ToString::to_string),
+        live: v
+            .get("live")
+            .and_then(|s| s.as_str())
+            .map(ToString::to_string),
+        lit: v
+            .get("lit")
+            .and_then(|s| s.as_str())
+            .map(ToString::to_string),
         accel: v.get("accel").and_then(serde_json::Value::as_bool),
     }
 }
@@ -534,10 +556,22 @@ fn parse_legacy_step(v: &serde_json::Value) -> Option<ConsoleStep> {
     let ty = v.get("type")?.as_str()?;
     match ty {
         "key" => Some(ConsoleStep::Key {
-            ctrl: v.get("ctrl").and_then(serde_json::Value::as_bool).unwrap_or(false),
-            alt: v.get("alt").and_then(serde_json::Value::as_bool).unwrap_or(false),
-            shift: v.get("shift").and_then(serde_json::Value::as_bool).unwrap_or(false),
-            meta: v.get("meta").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            ctrl: v
+                .get("ctrl")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            alt: v
+                .get("alt")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            shift: v
+                .get("shift")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            meta: v
+                .get("meta")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
             vk: v
                 .get("vk")
                 .and_then(serde_json::Value::as_u64)
@@ -582,7 +616,10 @@ fn parse_legacy_step(v: &serde_json::Value) -> Option<ConsoleStep> {
                 .unwrap_or_default()
                 .to_string(),
             op: v.get("op")?.as_str()?.to_string(),
-            args: v.get("args").cloned().unwrap_or_else(|| serde_json::json!({})),
+            args: v
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
             fallback: parse_legacy_steps(v.get("fallback")),
         }),
         "unsupported" => Some(ConsoleStep::Unsupported {
@@ -3257,13 +3294,22 @@ label = "Z"
         assert_eq!(loaded.apps, vec!["prismforge".to_string()]);
         assert_eq!(loaded.workspaces.len(), 5, "must have 5 workspaces");
         assert_eq!(
-            loaded.workspaces.iter().map(|w| w.name.clone()).collect::<Vec<_>>(),
+            loaded
+                .workspaces
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>(),
             vec!["Director", "Lookbook", "Animation", "FX", "Audio"]
         );
 
         // Every workspace has 12 tiles, 6 knobs, and a wheel.
         for ws in &loaded.workspaces {
-            assert_eq!(ws.cells.len(), 12, "workspace {} must have 12 tiles", ws.name);
+            assert_eq!(
+                ws.cells.len(),
+                12,
+                "workspace {} must have 12 tiles",
+                ws.name
+            );
             assert_eq!(ws.knobs.len(), 6, "workspace {} must have 6 knobs", ws.name);
             assert_eq!(ws.wheel.label, "Frame Scrub");
         }
@@ -3311,7 +3357,10 @@ label = "Z"
             );
             match &cell.steps[0] {
                 ConsoleStep::Bridge { op, fallback, .. } => {
-                    assert_eq!(op, expected_op, "tile {tile_label} in {ws_name} must have op {expected_op}");
+                    assert_eq!(
+                        op, expected_op,
+                        "tile {tile_label} in {ws_name} must have op {expected_op}"
+                    );
                     assert!(
                         !fallback.is_empty(),
                         "bridge step for {tile_label} in {ws_name} must have a keystroke fallback"
@@ -3319,10 +3368,14 @@ label = "Z"
                     // Verify fallback is a keystroke
                     match &fallback[0] {
                         ConsoleStep::Key { .. } => {}
-                        other => panic!("fallback for {tile_label} in {ws_name} must be a Key step, got {other:?}"),
+                        other => panic!(
+                            "fallback for {tile_label} in {ws_name} must be a Key step, got {other:?}"
+                        ),
                     }
                 }
-                other => panic!("tile {tile_label} in {ws_name} must be a Bridge step, got {other:?}"),
+                other => {
+                    panic!("tile {tile_label} in {ws_name} must be a Bridge step, got {other:?}")
+                }
             }
         }
 
@@ -3363,28 +3416,41 @@ label = "Z"
                     assert_eq!(op, "play_pause");
                     assert!(!fallback.is_empty());
                 }
-                other => panic!("Frame Scrub press in {} must be Bridge, got {:?}", ws.name, other),
+                other => panic!(
+                    "Frame Scrub press in {} must be Bridge, got {:?}",
+                    ws.name, other
+                ),
             }
             match &frame_scrub.left[0] {
                 ConsoleStep::Bridge { op, fallback, .. } => {
                     assert_eq!(op, "prev_frame");
                     assert!(!fallback.is_empty());
                 }
-                other => panic!("Frame Scrub left in {} must be Bridge, got {:?}", ws.name, other),
+                other => panic!(
+                    "Frame Scrub left in {} must be Bridge, got {:?}",
+                    ws.name, other
+                ),
             }
             match &frame_scrub.right[0] {
                 ConsoleStep::Bridge { op, fallback, .. } => {
                     assert_eq!(op, "next_frame");
                     assert!(!fallback.is_empty());
                 }
-                other => panic!("Frame Scrub right in {} must be Bridge, got {:?}", ws.name, other),
+                other => panic!(
+                    "Frame Scrub right in {} must be Bridge, got {:?}",
+                    ws.name, other
+                ),
             }
         }
 
         // Verify live/lit bindings on state-mirroring tiles.
         // Play / Pause tiles: live = prismforge:playing, lit = prismforge:playing
         for ws_name in ["Director", "Lookbook", "Animation", "FX", "Audio"] {
-            let ws = loaded.workspaces.iter().find(|w| w.name == ws_name).unwrap();
+            let ws = loaded
+                .workspaces
+                .iter()
+                .find(|w| w.name == ws_name)
+                .unwrap();
             let cell = ws.cells.iter().find(|c| c.label == "Play / Pause").unwrap();
             assert_eq!(
                 cell.live.as_deref(),
@@ -3400,7 +3466,11 @@ label = "Z"
 
         // 2.5D Light tiles: lit = prismforge:lighting_25d (only in Lookbook and FX)
         for ws_name in ["Lookbook", "FX"] {
-            let ws = loaded.workspaces.iter().find(|w| w.name == ws_name).unwrap();
+            let ws = loaded
+                .workspaces
+                .iter()
+                .find(|w| w.name == ws_name)
+                .unwrap();
             let cell = ws.cells.iter().find(|c| c.label == "2.5D Light").unwrap();
             assert_eq!(
                 cell.lit.as_deref(),
@@ -3410,7 +3480,11 @@ label = "Z"
         }
 
         // 2.5D Puppet tiles: lit = prismforge:puppet_25d (only in Lookbook)
-        let ws = loaded.workspaces.iter().find(|w| w.name == "Lookbook").unwrap();
+        let ws = loaded
+            .workspaces
+            .iter()
+            .find(|w| w.name == "Lookbook")
+            .unwrap();
         let cell = ws.cells.iter().find(|c| c.label == "2.5D Puppet").unwrap();
         assert_eq!(
             cell.lit.as_deref(),
@@ -3425,13 +3499,23 @@ label = "Z"
             "home button must have two steps"
         );
         match &loaded.buttons["home"].steps[0] {
-            ConsoleStep::Bridge { app, op, args, fallback } => {
+            ConsoleStep::Bridge {
+                app,
+                op,
+                args,
+                fallback,
+            } => {
                 assert_eq!(app, "prismforge");
                 assert_eq!(op, "focus_prismforge");
                 assert_eq!(args, &serde_json::json!({}));
-                assert!(fallback.is_empty(), "focus_prismforge should have no fallback");
+                assert!(
+                    fallback.is_empty(),
+                    "focus_prismforge should have no fallback"
+                );
             }
-            other => panic!("home button first step must be Bridge focus_prismforge, got {other:?}"),
+            other => {
+                panic!("home button first step must be Bridge focus_prismforge, got {other:?}")
+            }
         }
         match &loaded.buttons["home"].steps[1] {
             ConsoleStep::Workspace { target } => {
@@ -3448,8 +3532,14 @@ label = "Z"
             .find(|p| p.id == "prismforge")
             .expect("the prismforge profile is listed");
         assert_eq!(prismforge.workspaces.len(), 5);
-        assert_eq!(prismforge.workspaces[0].cells[1].steps, loaded.workspaces[0].cells[1].steps);
-        assert_eq!(prismforge.workspaces[0].cells[2].lit, loaded.workspaces[0].cells[2].lit);
+        assert_eq!(
+            prismforge.workspaces[0].cells[1].steps,
+            loaded.workspaces[0].cells[1].steps
+        );
+        assert_eq!(
+            prismforge.workspaces[0].cells[2].lit,
+            loaded.workspaces[0].cells[2].lit
+        );
 
         store.save(prismforge).unwrap();
         let raw = std::fs::read_to_string(tmp.path().join("prismforge/profile.toml")).unwrap();
