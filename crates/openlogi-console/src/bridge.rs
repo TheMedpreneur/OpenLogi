@@ -729,11 +729,11 @@ mod tests {
 
     #[test]
     fn load_or_create_token_is_never_seen_readable_by_others() {
-        // A watcher polls the token path in a tight loop and reports the mode at
+        // A polling thread watches the token path and reports the mode at
         // the first moment the new secret is there. A writer that creates the
         // file with default permissions and tightens it afterwards leaves the
-        // secret readable by group/other in between, which the watcher catches
-        // in at least one of the rounds. A file created 0600 from the start, or
+        // secret readable by group/other in between, which it catches in at
+        // least one of the rounds. A file created 0600 from the start, or
         // restricted before the secret lands in it, is never observable wider,
         // whatever the interleaving.
         //
@@ -743,29 +743,29 @@ mod tests {
         for replace_short in [false, true] {
             for _ in 0..25 {
                 let tmp = tempdir().unwrap();
-                let watched = tmp.path().join(".ct-studio").join("bridge-token");
+                let token_file = tmp.path().join(".ct-studio").join("bridge-token");
                 if replace_short {
-                    fs::create_dir_all(watched.parent().unwrap()).unwrap();
-                    fs::write(&watched, "short").unwrap();
-                    fs::set_permissions(&watched, fs::Permissions::from_mode(0o644)).unwrap();
+                    fs::create_dir_all(token_file.parent().unwrap()).unwrap();
+                    fs::write(&token_file, "short").unwrap();
+                    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644)).unwrap();
                 }
-                let trigger = watched.clone();
-                let watcher = std::thread::spawn(move || {
+                let path = token_file.clone();
+                let poller = std::thread::spawn(move || {
                     loop {
                         // The secret has landed once the file exists and no longer
                         // holds the short placeholder.
                         let landed = if replace_short {
-                            fs::read_to_string(&trigger).is_ok_and(|t| t.trim().len() >= 32)
+                            fs::read_to_string(&path).is_ok_and(|t| t.trim().len() >= 32)
                         } else {
-                            trigger.is_file()
+                            path.is_file()
                         };
                         if landed {
-                            break mode_bits(&trigger);
+                            break mode_bits(&path);
                         }
                     }
                 });
                 assert!(load_or_create_token_in(tmp.path()).is_some());
-                widest |= watcher.join().unwrap() & 0o077;
+                widest |= poller.join().unwrap() & 0o077;
             }
         }
         assert_eq!(
