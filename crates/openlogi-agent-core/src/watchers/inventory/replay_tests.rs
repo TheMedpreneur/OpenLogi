@@ -833,6 +833,64 @@ fn probe_tracker_surfaces_once_per_threshold_crossing() {
     assert_eq!(tracker.record_retirement(at(612)), None);
 }
 
+/// The tracker under a steady cadence, the clock moved by the test. A
+/// retirement every 120 s to 150 s keeps exactly five inside the window, so
+/// the count sits at the threshold instead of crossing it: that is one event,
+/// not one per retirement.
+#[test]
+fn probe_tracker_stays_one_event_on_a_cadence_that_sits_at_the_threshold() {
+    use super::{PROBE_CYCLE_THRESHOLD, PROBE_CYCLE_WINDOW, ProbeCycleTracker};
+    use std::time::Instant;
+
+    let events_in_six_hours = |cadence: u64| {
+        let start = Instant::now();
+        let mut tracker = ProbeCycleTracker::default();
+        (0..6 * 3600)
+            .step_by(usize::try_from(cadence).unwrap())
+            .filter(|second| {
+                tracker
+                    .record_retirement(start + Duration::from_secs(*second))
+                    .is_some()
+            })
+            .count()
+    };
+    for cadence in [121, 135, 150] {
+        assert_eq!(
+            events_in_six_hours(cadence),
+            1,
+            "a retirement every {cadence} s"
+        );
+    }
+    // Faster, the count passes the threshold and stays above it: one crossing
+    // all the same. Slower, it never gets there.
+    assert_eq!(events_in_six_hours(120), 1);
+    assert_eq!(events_in_six_hours(151), 0);
+
+    // After a crossing, the count hovers at the threshold and dips to three
+    // without the node ever calming down to the re-arm level: still the one
+    // crossing.
+    let start = Instant::now();
+    let at = |second: u64| start + Duration::from_secs(second);
+    let mut tracker = ProbeCycleTracker::default();
+    let mut events = 0;
+    for second in [0, 1, 2, 3, 4, 601, 603, 605, 1202, 1203, 1204, 1205] {
+        events += usize::from(tracker.record_retirement(at(second)).is_some());
+    }
+    assert_eq!(
+        events, 1,
+        "one crossing while the count hovers at the threshold"
+    );
+
+    // The node rests until the window is empty, then fails again: the fifth
+    // of the new run crosses once more.
+    let rested = 1205 + PROBE_CYCLE_WINDOW.as_secs() + 1;
+    for offset in 0..PROBE_CYCLE_THRESHOLD {
+        let second = rested + u64::try_from(offset).unwrap();
+        events += usize::from(tracker.record_retirement(at(second)).is_some());
+    }
+    assert_eq!(events, 2, "a node that calmed down crosses again");
+}
+
 /// After a wake the capture watchdog can find a direct channel dead long
 /// before inventory's own probes would (#2020). Its report must wake the
 /// worker, which retires the channel without probing it and reopens it, with

@@ -50,17 +50,28 @@ const PROBE_CYCLE_WINDOW: Duration = Duration::from_secs(600);
 /// its link unstable.
 const PROBE_CYCLE_THRESHOLD: usize = 5;
 
+/// How far a node's retirements must have fallen, inside
+/// [`PROBE_CYCLE_WINDOW`], before the node can be called unstable again.
+/// Well below the threshold, so a count that hovers at or just under it is
+/// still the same crossing.
+const PROBE_CYCLE_REARM: usize = 2;
+
 /// One node's channels retired for failing probes inside
 /// [`PROBE_CYCLE_WINDOW`], and the one event that crossing
 /// [`PROBE_CYCLE_THRESHOLD`] produces.
 ///
-/// A node that goes on failing stays quiet after the crossing: the count never
-/// falls back below the threshold while the retirements keep coming, so the
-/// event is aggregated rather than repeated on every retire/reopen cycle, and
-/// only a node that calmed down can cross again.
+/// A node that goes on failing stays quiet after the crossing: the event
+/// fires when the count reaches the threshold, and cannot fire again until
+/// the count has fallen to [`PROBE_CYCLE_REARM`]. That holds while the count
+/// stays above the threshold, and while it hovers at it — a retirement every
+/// 121 s to 150 s keeps exactly five inside the window — so the event is
+/// aggregated rather than repeated on every retire/reopen cycle, and only a
+/// node that calmed down can cross again.
 #[derive(Debug, Default)]
 struct ProbeCycleTracker {
     retirements: Vec<Instant>,
+    /// Crossed the threshold, and not calmed down since.
+    unstable: bool,
 }
 
 impl ProbeCycleTracker {
@@ -70,7 +81,14 @@ impl ProbeCycleTracker {
         self.retirements.push(now);
         self.retirements
             .retain(|at| now.saturating_duration_since(*at) <= PROBE_CYCLE_WINDOW);
-        (self.retirements.len() == PROBE_CYCLE_THRESHOLD).then_some(self.retirements.len())
+        let count = self.retirements.len();
+        if count <= PROBE_CYCLE_REARM {
+            self.unstable = false;
+        } else if count >= PROBE_CYCLE_THRESHOLD && !self.unstable {
+            self.unstable = true;
+            return Some(count);
+        }
+        None
     }
 }
 
