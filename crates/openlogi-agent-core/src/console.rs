@@ -209,19 +209,20 @@ struct ConsoleInner {
     prismfield_needs_you: u64,
     first_prismfield_poll: bool,
     hw_tx: Option<mpsc::Sender<HwCommand>>,
-    /// When the press currently held on each control started, by [`PressKey`].
+    /// When the press currently held on each touch started, by [`PressKey`].
     press_started: BTreeMap<PressKey, Instant>,
+    /// Each physical button held down whose binding has `long` steps, by
+    /// control id.
+    held_buttons: BTreeMap<u8, HeldButton>,
     /// Toggle controls (`toggle` + `off_steps`) whose latch is on, by control key.
     toggled_on: BTreeSet<String>,
     /// How long a press must be held to run a control's `long` steps.
     long_press_after: Duration,
 }
 
-/// Identifies the press a start time belongs to.
+/// Identifies the touch a start time belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PressKey {
-    /// A physical button, by control id.
-    Button(u8),
     /// A touch on the main display, by touch id.
     Touch(u8),
     /// A touch on the strip, by touch id.
@@ -231,12 +232,57 @@ enum PressKey {
 /// What one physical button event runs.
 #[derive(Debug)]
 enum ButtonPress {
-    /// The button's short-press behaviour.
+    /// A knob press: its steps are the knob's own `press` steps.
     Short,
+    /// A button's binding, as a press held `held`.
+    Press {
+        /// The binding, resolved where the button went down.
+        binding: Box<ControlDef>,
+        /// The key the binding's toggle latch is kept under.
+        toggle_key: String,
+        /// How long the button was held once it is released; `None` for a
+        /// press that runs on the press edge.
+        held: Option<Duration>,
+    },
+    /// A page button with nothing bound for a short press: the default switch
+    /// to this workspace.
+    DefaultPage(usize),
     /// These long-press steps: the button was held long enough.
     Long(Vec<ConsoleStep>),
     /// Nothing: the press is still held, or it is a release nobody waits for.
     Held,
+}
+
+/// A physical button held down: when it went down, and the binding it
+/// resolved to there.
+struct HeldButton {
+    started: Instant,
+    binding: Box<ControlDef>,
+    /// The key the binding's toggle latch is kept under.
+    toggle_key: String,
+    /// The workspace a page button switches to when its binding has nothing
+    /// for the press that ended.
+    page: Option<usize>,
+}
+
+impl HeldButton {
+    /// What releasing the button runs, given how long a long press is.
+    fn released(self, long_press_after: Duration) -> ButtonPress {
+        let held = self.started.elapsed();
+        if held >= long_press_after {
+            return ButtonPress::Long(self.binding.long.clone());
+        }
+        // A tap on a page button whose binding has nothing for a short press
+        // keeps the default switch, like a button without `long` steps.
+        match self.page {
+            Some(page) if self.binding.steps.is_empty() => ButtonPress::DefaultPage(page),
+            _ => ButtonPress::Press {
+                binding: self.binding,
+                toggle_key: self.toggle_key,
+                held: Some(held),
+            },
+        }
+    }
 }
 
 /// The press behaviour a control's binding defines, as tiles, round and page
@@ -355,6 +401,7 @@ impl ConsoleController {
             first_prismfield_poll: true,
             hw_tx: None,
             press_started: BTreeMap::new(),
+            held_buttons: BTreeMap::new(),
             toggled_on: BTreeSet::new(),
             long_press_after: LONG_PRESS_AFTER,
         };
@@ -1092,6 +1139,7 @@ impl ConsoleController {
                 guard.connected_model = model;
                 // A new link has no press still held from the old one.
                 guard.press_started.clear();
+                guard.held_buttons.clear();
                 true
             }
         };
@@ -1118,56 +1166,14 @@ impl ConsoleController {
 
     /// Decide what one physical button event runs.
     ///
-    /// A button whose binding has `long` steps waits for its release: the press
-    /// edge only starts the clock, and the release runs the long steps when the
-    /// button was held at least `long_press_after`, or the button's short-press
-    /// behaviour otherwise. A button without `long` steps runs its short-press
-    /// behaviour on the press edge exactly as before, and its release runs
-    /// nothing.
-    fn button_press(&self, control: u8, down: bool) -> ButtonPress {
-        let now = Instant::now();
-        let key = PressKey::Button(control);
-        self.with_state(|g| {
-            let long: Vec<ConsoleStep> = if (0x07..=0x0E).contains(&control) {
-                let page = usize::from(control - 0x07);
-                let page_name = page_button_name(control)
-                    .map_or_else(|| format!("page-{}", page + 1), str::to_string);
-                Self::page_button_binding(g, &page_name).map_or_else(Vec::new, |b| b.long.clone())
-            } else if (1..=6).contains(&control) {
-                // Knob presses have no long-press binding.
-                Vec::new()
-            } else {
-                Self::round_button_binding(g, control).map_or_else(Vec::new, |b| b.long.clone())
-            };
-            if long.is_empty() {
-                return if down {
-                    ButtonPress::Short
-                } else {
-                    ButtonPress::Held
-                };
-            }
-            if down {
-                g.press_started.insert(key, now);
-                return ButtonPress::Held;
-            }
-            let held_long = g
-                .press_started
-                .remove(&key)
-                .is_some_and(|start| now.saturating_duration_since(start) >= g.long_press_after);
-            if held_long {
-                ButtonPress::Long(long)
-            } else {
-                ButtonPress::Short
-            }
-        })
-        .unwrap_or(if down {
-            ButtonPress::Short
-        } else {
-            ButtonPress::Held
-        })
-    }
-
-    /// A page button's short press.
+    /// A button's binding is resolved once, where the button goes down, and
+    /// its release reuses it: a press can switch workspace or profile, and the
+    /// release must not run what is bound to the same button there. A binding
+    /// with `long` steps waits for the release: the press edge only starts the
+    /// clock, and the release runs the binding as the long press it was held,
+    /// or as a short press otherwise. A binding without `long` steps runs its
+    /// short-press behaviour on the press edge exactly as before, and its
+    /// release runs nothing.
     ///
     /// Page buttons (0x07..=0x0E) take a profile binding keyed `"page-1"`..`"page-8"`,
     /// workspace-level before profile-level. A binding with short-press steps
@@ -1175,39 +1181,61 @@ impl ConsoleController {
     /// leaves the switch in place. The lookup does not depend on `keys_live`: a
     /// report-only press on a bound page button does nothing rather than running
     /// the switch the binding replaced.
-    fn press_page_button(&self, control: u8, dispatcher: &crate::runtime::ActionDispatcher) {
-        let page = usize::from(control - 0x07);
-        let page_name =
-            page_button_name(control).map_or_else(|| format!("page-{}", page + 1), str::to_string);
-        let bound = self
-            .with_state(|g| {
-                Self::page_button_binding(g, &page_name)
-                    .filter(|b| !b.steps.is_empty())
-                    .map(|b| (b.clone(), Self::toggle_key(g, &page_name)))
-            })
-            .flatten();
-        match bound {
-            // Nothing bound for this page button: the default workspace switch.
-            None => {
-                let _ = self.set_workspace(page);
+    fn button_press(&self, control: u8, down: bool) -> ButtonPress {
+        self.with_state(|g| {
+            let page = (0x07..=0x0E)
+                .contains(&control)
+                .then(|| usize::from(control - 0x07));
+            if !down {
+                let Some(held) = g.held_buttons.remove(&control) else {
+                    return ButtonPress::Held;
+                };
+                return held.released(g.long_press_after);
             }
-            Some((binding, toggle_key)) => {
-                self.run_press(PressBinding::from(&binding), &toggle_key, None, dispatcher);
+            if (1..=6).contains(&control) {
+                // Knob presses have no long-press binding.
+                return ButtonPress::Short;
             }
-        }
-    }
-
-    /// A round button's (or any other physical button's) short press.
-    fn press_round_button(&self, control: u8, dispatcher: &crate::runtime::ActionDispatcher) {
-        let bound = self
-            .with_state(|g| {
-                Self::round_button_binding(g, control)
-                    .map(|b| (b.clone(), Self::toggle_key(g, &format!("button/{control}"))))
-            })
-            .flatten();
-        if let Some((binding, toggle_key)) = bound {
-            self.run_press(PressBinding::from(&binding), &toggle_key, None, dispatcher);
-        }
+            let name = match page {
+                Some(page) => page_button_name(control)
+                    .map_or_else(|| format!("page-{}", page + 1), str::to_string),
+                None => format!("button/{control}"),
+            };
+            let binding = match page {
+                Some(_) => Self::page_button_binding(g, &name).cloned(),
+                None => Self::round_button_binding(g, control).cloned(),
+            };
+            // Nothing bound for this page button here, where it went down:
+            // the default workspace switch.
+            let bound =
+                binding.filter(|b| page.is_none() || !(b.steps.is_empty() && b.long.is_empty()));
+            let Some(binding) = bound else {
+                return page.map_or(ButtonPress::Held, ButtonPress::DefaultPage);
+            };
+            let toggle_key = Self::toggle_key(g, &name);
+            if binding.long.is_empty() {
+                return ButtonPress::Press {
+                    binding: Box::new(binding),
+                    toggle_key,
+                    held: None,
+                };
+            }
+            g.held_buttons.insert(
+                control,
+                HeldButton {
+                    started: Instant::now(),
+                    binding: Box::new(binding),
+                    toggle_key,
+                    page,
+                },
+            );
+            ButtonPress::Held
+        })
+        .unwrap_or(if down {
+            ButtonPress::Short
+        } else {
+            ButtonPress::Held
+        })
     }
 
     /// The binding a round button resolves to.
@@ -1347,10 +1375,25 @@ impl ConsoleController {
                             how: "press".into(),
                         });
                     }
-                    if matches!(press, ButtonPress::Short) {
-                        self.press_page_button(control, dispatcher);
-                    } else if let ButtonPress::Long(steps) = press {
-                        self.execute_steps(&steps, dispatcher);
+                    match press {
+                        // Nothing bound for this page button: the default workspace switch.
+                        ButtonPress::DefaultPage(page) => {
+                            let _ = self.set_workspace(page);
+                        }
+                        ButtonPress::Press {
+                            binding,
+                            toggle_key,
+                            held,
+                        } => {
+                            self.run_press(
+                                PressBinding::from(binding.as_ref()),
+                                &toggle_key,
+                                held,
+                                dispatcher,
+                            );
+                        }
+                        ButtonPress::Long(steps) => self.execute_steps(&steps, dispatcher),
+                        ButtonPress::Short | ButtonPress::Held => {}
                     }
                 } else if (1..=6).contains(&control) {
                     let idx = usize::from(control - 1);
@@ -1384,9 +1427,20 @@ impl ConsoleController {
                         });
                     }
                     match press {
-                        ButtonPress::Short => self.press_round_button(control, dispatcher),
+                        ButtonPress::Press {
+                            binding,
+                            toggle_key,
+                            held,
+                        } => {
+                            self.run_press(
+                                PressBinding::from(binding.as_ref()),
+                                &toggle_key,
+                                held,
+                                dispatcher,
+                            );
+                        }
                         ButtonPress::Long(steps) => self.execute_steps(&steps, dispatcher),
-                        ButtonPress::Held => {}
+                        ButtonPress::Short | ButtonPress::Held | ButtonPress::DefaultPage(_) => {}
                     }
                 }
             }
@@ -3049,5 +3103,73 @@ mod tests {
 
         assert_eq!(ctrl.inner.lock().unwrap().workspace, 2);
         assert_eq!(obs.snapshot().consoles[0].workspace_name, "Three");
+    }
+
+    /// A physical button (`control`) going down or being released, as the
+    /// device reports it.
+    fn button_event(control: u8, down: bool) -> openlogi_console::events::DeviceEvent {
+        openlogi_console::events::DeviceEvent::Press { control, down }
+    }
+
+    #[test]
+    fn a_button_release_runs_only_the_binding_its_press_resolved() {
+        // `page-3` is unbound in `w0`, bound with long steps in `w1`, and
+        // bound with short steps to `w1` and long steps to `w0` in `w2`.
+        let mut workspaces = step_count_workspaces(3);
+        workspaces[1].buttons = BTreeMap::from([(
+            "page-3".into(),
+            ControlDef {
+                long: go("w1"),
+                ..Default::default()
+            },
+        )]);
+        workspaces[2].buttons = BTreeMap::from([(
+            "page-3".into(),
+            ControlDef {
+                steps: go("w1"),
+                long: go("w0"),
+                ..Default::default()
+            },
+        )]);
+        let profile = ConsoleProfile {
+            id: "page-release".into(),
+            name: "Page Release".into(),
+            home_workspace: 0,
+            workspaces,
+            ..Default::default()
+        };
+        let runtime = test_action_runtime();
+        let workspace = |ctrl: &ConsoleController| ctrl.inner.lock().unwrap().workspace;
+        let press = |ctrl: &ConsoleController, down: bool| {
+            ctrl.handle_device_event(&button_event(0x09, down), &runtime.dispatcher());
+        };
+
+        // A tap from `w0`, where the button is unbound: the press switches to
+        // page three, and the release runs nothing of what is bound there.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+        set_long_press_after(&ctrl, Duration::from_secs(3600));
+        press(&ctrl, true);
+        assert_eq!(workspace(&ctrl), 2, "an unbound page button switches pages");
+        press(&ctrl, false);
+        assert_eq!(
+            workspace(&ctrl),
+            2,
+            "the release must not run the binding the switch just exposed"
+        );
+
+        // A held press from `w2` while another control moves to `w1` before
+        // the release: the long steps are those of the binding the press
+        // resolved to, not `w1`'s.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+        set_long_press_after(&ctrl, Duration::ZERO);
+        ctrl.set_workspace(2).unwrap();
+        press(&ctrl, true);
+        ctrl.set_workspace(1).unwrap();
+        press(&ctrl, false);
+        assert_eq!(
+            workspace(&ctrl),
+            0,
+            "the release runs the long steps resolved at the press"
+        );
     }
 }
