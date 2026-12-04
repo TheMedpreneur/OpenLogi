@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 use openlogi_console::bridge::{AlertBuzzer, BridgeClient, BridgeEndpoint, load_or_create_token};
 use openlogi_console::commands::VibratePattern;
 use openlogi_console::discovery::ConsoleModel;
-use openlogi_console::models::{button_name, descriptor_for, page_button_name};
+use openlogi_console::models::{PixelEndian, button_name, descriptor_for, page_button_name};
 use openlogi_console::profile::{
-    ConsoleProfile, ConsoleStep, ConsoleStore, ControlDef, TouchStripDef, normalize_app,
+    ConsoleProfile, ConsoleStep, ConsoleStore, ControlDef, DialDef, TouchStripDef, WorkspaceDef,
+    normalize_app,
 };
+use openlogi_console::render::{fill_rect_rgb565, render_png_to_rgb565, solid_rgb565};
 use openlogi_core::app::ForegroundApp;
 use openlogi_core::binding::Action;
 use openlogi_core::config::ConsoleConfig;
@@ -35,6 +37,142 @@ const LONG_PRESS_AFTER: Duration = Duration::from_millis(500);
 /// How much further a dial must turn to earn one more step of acceleration,
 /// counted in the event's `delta`. A single detent (`|delta| = 1`) stays one step.
 const ACCEL_DELTA_PER_STEP: u8 = 16;
+
+/// Thickness and colour of the frame drawn around a control whose `lit`
+/// binding is on.
+const LIT_FRAME_PX: u16 = 4;
+const LIT_FRAME_RGB: [u8; 3] = [255, 196, 64];
+
+/// Size and inset of the badge drawn on a control with a `live` binding, and
+/// its colour when the bound value is on and when it is off.
+const LIVE_BADGE_PX: u16 = 14;
+const LIVE_BADGE_INSET: u16 = 6;
+const LIVE_ON_RGB: [u8; 3] = [64, 220, 110];
+const LIVE_OFF_RGB: [u8; 3] = [86, 94, 110];
+
+/// A control definition that is drawn on the display and carries `live` and
+/// `lit` bindings: a tile, a knob, the wheel, the touch strip.
+trait BoundFace {
+    /// Name of the face image to draw.
+    fn face(&self) -> Option<&str>;
+    /// Binding (`"<app>:<state-key>"`) whose value the control shows as a badge.
+    fn live(&self) -> Option<&str>;
+    /// Binding whose value being on lights the control up.
+    fn lit(&self) -> Option<&str>;
+}
+
+impl BoundFace for ControlDef {
+    fn face(&self) -> Option<&str> {
+        self.face.as_deref()
+    }
+
+    fn live(&self) -> Option<&str> {
+        self.live.as_deref()
+    }
+
+    fn lit(&self) -> Option<&str> {
+        self.lit.as_deref()
+    }
+}
+
+impl BoundFace for DialDef {
+    fn face(&self) -> Option<&str> {
+        self.face.as_deref()
+    }
+
+    fn live(&self) -> Option<&str> {
+        self.live.as_deref()
+    }
+
+    fn lit(&self) -> Option<&str> {
+        self.lit.as_deref()
+    }
+}
+
+impl BoundFace for TouchStripDef {
+    fn face(&self) -> Option<&str> {
+        self.face.as_deref()
+    }
+
+    fn live(&self) -> Option<&str> {
+        self.live.as_deref()
+    }
+
+    fn lit(&self) -> Option<&str> {
+        self.lit.as_deref()
+    }
+}
+
+/// Whether a bridge state value counts as on.
+fn state_is_truthy(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "false" | "0" | "off" | "no"
+    )
+}
+
+/// What `binding` resolves to in `states`.
+fn bound_value<'a>(
+    binding: Option<&'a str>,
+    states: &'a BTreeMap<String, Option<String>>,
+) -> Option<&'a str> {
+    binding
+        .and_then(|binding| states.get(binding))
+        .and_then(|value| value.as_deref())
+}
+
+/// The RGB565 pixels of one drawn control: its face, or the blank fill when it
+/// has none, with its `live` and `lit` bindings reflected.
+///
+/// A `lit` binding whose value is on draws a frame around the face. A `live`
+/// binding that resolves draws a badge coloured by whether its value is on. A
+/// binding that resolves to nothing (its bridge is not connected, or never
+/// reported the key) draws nothing, so the control shows exactly what it showed
+/// before bindings existed.
+fn face_pixels(
+    store: &ConsoleStore,
+    profile_id: &str,
+    control: Option<&dyn BoundFace>,
+    size: [u16; 2],
+    endian: PixelEndian,
+    blank: [u8; 3],
+    states: &BTreeMap<String, Option<String>>,
+) -> Vec<u8> {
+    let [width, height] = size;
+    let mut pixels = control
+        .and_then(|c| c.face())
+        .and_then(|face| store.read_face(profile_id, face))
+        .and_then(|bytes| render_png_to_rgb565(&bytes, width, height, endian).ok())
+        .unwrap_or_else(|| solid_rgb565(blank[0], blank[1], blank[2], width, height, endian));
+    let lit = || bound_value(control.and_then(|c| c.lit()), states);
+    let live = || bound_value(control.and_then(|c| c.live()), states);
+    if lit().is_some_and(state_is_truthy) {
+        let (w, h, t) = (width, height, LIT_FRAME_PX);
+        for rect in [
+            [0, 0, w, t],
+            [0, h - t, w, t],
+            [0, 0, t, h],
+            [w - t, 0, t, h],
+        ] {
+            fill_rect_rgb565(&mut pixels, width, height, endian, rect, LIT_FRAME_RGB);
+        }
+    }
+    if let Some(value) = live() {
+        let rgb = if state_is_truthy(value) {
+            LIVE_ON_RGB
+        } else {
+            LIVE_OFF_RGB
+        };
+        let rect = [
+            width - LIVE_BADGE_PX - LIVE_BADGE_INSET,
+            height - LIVE_BADGE_PX - LIVE_BADGE_INSET,
+            LIVE_BADGE_PX,
+            LIVE_BADGE_PX,
+        ];
+        fill_rect_rgb565(&mut pixels, width, height, endian, rect, rgb);
+    }
+    pixels
+}
 
 /// Haptic pulse request emitted when an ambient bridge alert counter rises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,6 +644,24 @@ impl ConsoleController {
                 .filter(|(_, ep)| ep.ambient)
                 .map(|(app, _)| app.clone())
                 .collect();
+            // What the active workspace's `live`/`lit` bindings read, before and
+            // after this poll: a change means a tile now shows a different state
+            // than the one it was drawn with. Only bound values count, so a
+            // bridge chattering on keys no tile binds to never redraws.
+            let workspace = guard
+                .active_profile_idx
+                .and_then(|i| guard.profiles.get(i))
+                .and_then(|p| p.workspaces.get(guard.workspace))
+                .cloned()
+                .unwrap_or_default();
+            let bindings = Self::bound_bindings(&workspace);
+            let read_bound = |g: &ConsoleInner| -> Vec<Option<String>> {
+                bindings
+                    .iter()
+                    .map(|binding| Self::live_state_in(g, Some(binding)))
+                    .collect()
+            };
+            let bound_before = read_bound(&guard);
             for app in ambient_apps {
                 if let Some(client) = guard.bridges.get_mut(&app) {
                     let was_connected = client.is_connected();
@@ -519,6 +675,12 @@ impl ConsoleController {
                         any_changed = true;
                     }
                 }
+            }
+            if read_bound(&guard) != bound_before {
+                if let Some(tx) = &guard.hw_tx {
+                    let _ = tx.send(HwCommand::Redraw);
+                }
+                any_changed = true;
             }
             let count = guard
                 .bridges
@@ -557,6 +719,12 @@ impl ConsoleController {
     /// the tile then keeps whatever it showed rather than claiming a state.
     #[must_use]
     pub fn live_state(&self, binding: Option<&str>) -> Option<String> {
+        let guard = self.inner.lock().ok()?;
+        Self::live_state_in(&guard, binding)
+    }
+
+    /// [`Self::live_state`] against the state already held in `guard`.
+    fn live_state_in(guard: &ConsoleInner, binding: Option<&str>) -> Option<String> {
         let binding = binding?.trim();
         if binding.is_empty() {
             return None;
@@ -568,7 +736,6 @@ impl ConsoleController {
         if key.is_empty() {
             return None;
         }
-        let guard = self.inner.lock().ok()?;
         let app = if app.trim().is_empty() {
             guard
                 .active_profile_idx
@@ -583,6 +750,27 @@ impl ConsoleController {
             .get(&app)
             .filter(|client| client.is_connected())
             .and_then(|client| client.status().state.get(key).cloned())
+    }
+
+    /// Every `live` and `lit` binding of `ws`: the bridge values its tiles are drawn from.
+    fn bound_bindings(ws: &WorkspaceDef) -> Vec<String> {
+        let mut bindings = Vec::new();
+        let mut take = |live: &Option<String>, lit: &Option<String>| {
+            for binding in [live, lit].into_iter().flatten() {
+                bindings.push(binding.clone());
+            }
+        };
+        for cell in &ws.cells {
+            take(&cell.live, &cell.lit);
+        }
+        for knob in &ws.knobs {
+            take(&knob.live, &knob.lit);
+        }
+        take(&ws.wheel.live, &ws.wheel.lit);
+        if let Some(strip) = &ws.strip {
+            take(&strip.live, &strip.lit);
+        }
+        bindings
     }
 
     /// Translate a cross-device [`ConsoleStep`] into a native OpenLogi [`Action`] when applicable.
@@ -767,10 +955,6 @@ impl ConsoleController {
         dev: &mut openlogi_console::device::Device<C>,
     ) {
         use openlogi_console::commands::Command;
-        use openlogi_console::display::DisplayQuad;
-        use openlogi_console::events::MAIN_GRID_TOP_Y;
-        use openlogi_console::models::PixelEndian;
-        use openlogi_console::render::{render_png_to_rgb565, solid_rgb565};
 
         let snapshot = {
             let Ok(guard) = self.inner.lock() else {
@@ -782,81 +966,33 @@ impl ConsoleController {
             let Some(profile) = guard.profiles.get(idx).cloned() else {
                 return;
             };
+            let ws = profile
+                .workspaces
+                .get(guard.workspace)
+                .cloned()
+                .unwrap_or_default();
+            // What each of the workspace's `live`/`lit` bindings reads right now,
+            // so every control is drawn from one snapshot of the bridges.
+            let states: BTreeMap<String, Option<String>> = Self::bound_bindings(&ws)
+                .into_iter()
+                .map(|binding| {
+                    let value = Self::live_state_in(&guard, Some(&binding));
+                    (binding, value)
+                })
+                .collect();
             (
                 guard.store.clone(),
                 profile,
+                ws,
+                states,
                 guard.workspace,
                 guard.brightness,
             )
         };
-        let (store, profile, ws_idx, brightness) = snapshot;
-        let ws = profile.workspaces.get(ws_idx).cloned().unwrap_or_default();
+        let (store, profile, ws, states, ws_idx, brightness) = snapshot;
 
-        // 12 central 80×80 LCD grid tiles (LE RGB565 on DisplayQuad::Main), drawn
-        // from `MAIN_GRID_TOP_Y` down so the touch-strip band stays above them.
-        for cell in 0..12usize {
-            let x = u16::try_from(65 + (cell % 4) * 90).unwrap_or(65);
-            let y = MAIN_GRID_TOP_Y + u16::try_from((cell / 4) * 90).unwrap_or(0);
-            let pixels = ws
-                .cells
-                .get(cell)
-                .and_then(|c| c.face.as_deref())
-                .and_then(|f| store.read_face(&profile.id, f))
-                .and_then(|bytes| render_png_to_rgb565(&bytes, 80, 80, PixelEndian::Le).ok())
-                .unwrap_or_else(|| solid_rgb565(18, 22, 32, 80, 80, PixelEndian::Le));
-            let _ = dev.send(Command::DrawFramebuffer {
-                display: DisplayQuad::Main,
-                x,
-                y,
-                width: 80,
-                height: 80,
-                pixels,
-            });
-        }
-
-        // 6 side-strip knob tiles (60×90 LE RGB565 on DisplayQuad::Main)
-        for k in 0..6usize {
-            let x = if k < 3 { 0u16 } else { 420u16 };
-            let y = u16::try_from((k % 3) * 90).unwrap_or(0);
-            let pixels = ws
-                .knobs
-                .get(k)
-                .and_then(|d| d.face.as_deref())
-                .and_then(|f| store.read_face(&profile.id, f))
-                .and_then(|bytes| render_png_to_rgb565(&bytes, 60, 90, PixelEndian::Le).ok())
-                .unwrap_or_else(|| solid_rgb565(12, 15, 22, 60, 90, PixelEndian::Le));
-            let _ = dev.send(Command::DrawFramebuffer {
-                display: DisplayQuad::Main,
-                x,
-                y,
-                width: 60,
-                height: 90,
-                pixels,
-            });
-        }
-        let _ = dev.send(Command::RefreshDisplay {
-            display: DisplayQuad::Main,
-        });
-
-        // Circular touch wheel (240×240 BE RGB565 on DisplayQuad::Wheel)
-        let wheel_px = ws
-            .wheel
-            .face
-            .as_deref()
-            .and_then(|f| store.read_face(&profile.id, f))
-            .and_then(|bytes| render_png_to_rgb565(&bytes, 240, 240, PixelEndian::Be).ok())
-            .unwrap_or_else(|| solid_rgb565(16, 20, 30, 240, 240, PixelEndian::Be));
-        let _ = dev.send(Command::DrawFramebuffer {
-            display: DisplayQuad::Wheel,
-            x: 0,
-            y: 0,
-            width: 240,
-            height: 240,
-            pixels: wheel_px,
-        });
-        let _ = dev.send(Command::RefreshDisplay {
-            display: DisplayQuad::Wheel,
-        });
+        Self::draw_main_display(dev, &store, &profile.id, &ws, &states);
+        Self::draw_wheel(dev, &store, &profile.id, &ws, &states);
 
         // Page button LEDs 0x07..=0x0E
         let mut leds = Vec::with_capacity(8);
@@ -872,6 +1008,102 @@ impl ConsoleController {
         }
         let _ = dev.send(Command::SetColour { buttons: leds });
         let _ = dev.send(Command::SetBrightness(map_ct_brightness(brightness)));
+    }
+
+    /// The CT main display: the 12 grid tiles and the 6 knob tiles.
+    fn draw_main_display<C: openlogi_console::transport::Connection>(
+        dev: &mut openlogi_console::device::Device<C>,
+        store: &ConsoleStore,
+        profile_id: &str,
+        ws: &WorkspaceDef,
+        states: &BTreeMap<String, Option<String>>,
+    ) {
+        use openlogi_console::commands::Command;
+        use openlogi_console::display::DisplayQuad;
+        use openlogi_console::events::MAIN_GRID_TOP_Y;
+
+        // 12 central 80×80 LCD grid tiles (LE RGB565), drawn from
+        // `MAIN_GRID_TOP_Y` down so the touch-strip band stays above them.
+        for cell in 0..12usize {
+            let x = u16::try_from(65 + (cell % 4) * 90).unwrap_or(65);
+            let y = MAIN_GRID_TOP_Y + u16::try_from((cell / 4) * 90).unwrap_or(0);
+            let pixels = face_pixels(
+                store,
+                profile_id,
+                ws.cells.get(cell).map(|c| c as &dyn BoundFace),
+                [80, 80],
+                PixelEndian::Le,
+                [18, 22, 32],
+                states,
+            );
+            let _ = dev.send(Command::DrawFramebuffer {
+                display: DisplayQuad::Main,
+                x,
+                y,
+                width: 80,
+                height: 80,
+                pixels,
+            });
+        }
+
+        // 6 side-strip knob tiles (60×90 LE RGB565)
+        for k in 0..6usize {
+            let x = if k < 3 { 0u16 } else { 420u16 };
+            let y = u16::try_from((k % 3) * 90).unwrap_or(0);
+            let pixels = face_pixels(
+                store,
+                profile_id,
+                ws.knobs.get(k).map(|d| d as &dyn BoundFace),
+                [60, 90],
+                PixelEndian::Le,
+                [12, 15, 22],
+                states,
+            );
+            let _ = dev.send(Command::DrawFramebuffer {
+                display: DisplayQuad::Main,
+                x,
+                y,
+                width: 60,
+                height: 90,
+                pixels,
+            });
+        }
+        let _ = dev.send(Command::RefreshDisplay {
+            display: DisplayQuad::Main,
+        });
+    }
+
+    /// The CT's circular touch wheel (240×240 BE RGB565).
+    fn draw_wheel<C: openlogi_console::transport::Connection>(
+        dev: &mut openlogi_console::device::Device<C>,
+        store: &ConsoleStore,
+        profile_id: &str,
+        ws: &WorkspaceDef,
+        states: &BTreeMap<String, Option<String>>,
+    ) {
+        use openlogi_console::commands::Command;
+        use openlogi_console::display::DisplayQuad;
+
+        let pixels = face_pixels(
+            store,
+            profile_id,
+            Some(&ws.wheel as &dyn BoundFace),
+            [240, 240],
+            PixelEndian::Be,
+            [16, 20, 30],
+            states,
+        );
+        let _ = dev.send(Command::DrawFramebuffer {
+            display: DisplayQuad::Wheel,
+            x: 0,
+            y: 0,
+            width: 240,
+            height: 240,
+            pixels,
+        });
+        let _ = dev.send(Command::RefreshDisplay {
+            display: DisplayQuad::Wheel,
+        });
     }
 
     fn set_hardware_connected(&self, serial: Option<String>, model: ConsoleModel) {
@@ -2140,10 +2372,14 @@ mod tests {
         assert_eq!(turn(2, 127), 1);
     }
 
-    /// A loopback stand-in for `PrismForgeBridgeServer`: accepts one client, then
-    /// answers ops with the CT state snapshot the real bridge pushes.
+    /// A scriptable loopback stand-in for `PrismForgeBridgeServer`: it answers
+    /// every client line with the CT state snapshot it holds, pushes that state
+    /// again whenever the test changes it (as the real bridge's broadcast does),
+    /// and — like the real server rejecting a token it does not recognise — can
+    /// close the connection after `hello` without answering.
     struct PrismforgeBridgeStub {
         port: u16,
+        state: Arc<Mutex<serde_json::Value>>,
     }
 
     impl PrismforgeBridgeStub {
@@ -2157,10 +2393,25 @@ mod tests {
             Self::spawn_with(false)
         }
 
+        /// Change the state the bridge reports. It is pushed to the connected
+        /// client.
+        fn set_state(&self, state: serde_json::Value) {
+            *self.state.lock().unwrap() = state;
+        }
+
         fn spawn_with(answer: bool) -> Self {
             let listener =
                 std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
             let port = listener.local_addr().expect("the bound port").port();
+            let state = Arc::new(Mutex::new(serde_json::json!({
+                "mode": "setup",
+                "playing": false,
+                "lighting_25d": true,
+                "puppet_25d": false,
+            })));
+            let pushed = Arc::new(Mutex::new(serde_json::Value::Null));
+            let thread_state = Arc::clone(&state);
+            let thread_pushed = Arc::clone(&pushed);
             std::thread::Builder::new()
                 .name("prismforge-bridge-stub".into())
                 .spawn(move || {
@@ -2169,29 +2420,55 @@ mod tests {
                     let Ok((stream, _)) = listener.accept() else {
                         return;
                     };
-                    let Ok(reader_stream) = stream.try_clone() else {
+                    if stream
+                        .set_read_timeout(Some(Duration::from_millis(5)))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Ok(mut writer) = stream.try_clone() else {
                         return;
                     };
-                    let mut writer = stream;
-                    let state = serde_json::json!({
-                        "mode": "setup",
-                        "playing": false,
-                        "lighting_25d": true,
-                        "puppet_25d": false,
-                    });
-                    for line in BufReader::new(reader_stream).lines().map_while(Result::ok) {
-                        if line.trim().is_empty() {
-                            continue;
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        // Answer a client line; between lines, push whenever the
+                        // state has moved on from what this client last received.
+                        let answer_now = match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if line.trim().is_empty() {
+                                    continue;
+                                }
+                                if !answer && line.contains("\"hello\"") {
+                                    return;
+                                }
+                                true
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                *thread_state.lock().unwrap() != *thread_pushed.lock().unwrap()
+                            }
+                            Err(_) => break,
+                        };
+                        if answer_now {
+                            let current = thread_state.lock().unwrap().clone();
+                            let sent = writeln!(writer, "{{\"state\":{current}}}")
+                                .and_then(|()| writer.flush());
+                            if sent.is_err() {
+                                break;
+                            }
+                            *thread_pushed.lock().unwrap() = current;
                         }
-                        if !answer {
-                            return;
-                        }
-                        let _ = writeln!(writer, "{{\"state\":{state}}}");
-                        let _ = writer.flush();
                     }
                 })
                 .expect("the stub bridge thread starts");
-            Self { port }
+            Self { port, state }
         }
     }
 
@@ -2199,6 +2476,168 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
         }
+    }
+
+    /// A console link that records every packet sent to it and never answers.
+    #[derive(Clone, Default)]
+    struct RecordingLink {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl openlogi_console::transport::Connection for RecordingLink {
+        fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+            self.sent.lock().unwrap().push(data.to_vec());
+            Ok(())
+        }
+
+        fn recv(&mut self) -> std::io::Result<Vec<u8>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the recording link never answers",
+            ))
+        }
+    }
+
+    /// Draw the active workspace onto a fresh link and return the packets it
+    /// received, in the order they were sent: the 12 tiles, the 6 knobs, a
+    /// refresh, the wheel, a refresh, the page button LEDs, the brightness.
+    fn framebuffer_packets(ctrl: &ConsoleController) -> Vec<Vec<u8>> {
+        let link = RecordingLink::default();
+        let mut dev = openlogi_console::device::Device::new(link.clone());
+        ctrl.draw_active_workspace(&mut dev);
+        drop(dev);
+        Arc::try_unwrap(link.sent)
+            .expect("the device released its link")
+            .into_inner()
+            .unwrap()
+    }
+
+    /// The RGB565 pixels of one framebuffer packet. A packet is
+    /// `[len][cmd][txn]`, then `display, x, y, width, height` (10 bytes), then
+    /// the pixels; the transaction byte differs from packet to packet, so only
+    /// the pixels say what a tile shows.
+    fn drawn_pixels(packet: &[u8]) -> &[u8] {
+        &packet[13..]
+    }
+
+    /// Whether two framebuffer packets show the same pixels. Compared through
+    /// a helper so that a mismatch reports one line, not two 12 KB buffers.
+    fn shows_the_same(a: &[u8], b: &[u8]) -> bool {
+        drawn_pixels(a) == drawn_pixels(b)
+    }
+
+    /// Poll the ambient bridges until `done` holds, giving up after about a
+    /// second. Returns whether `done` ever held.
+    fn poll_until(ctrl: &ConsoleController, mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            let _ = ctrl.poll_ambient_alerts(Instant::now());
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Assert that `rx` holds exactly `expected` hardware commands and that
+    /// they are all redraws.
+    fn assert_only_redraws(rx: &mpsc::Receiver<HwCommand>, expected: usize) {
+        let mut redraws = 0;
+        while let Ok(command) = rx.try_recv() {
+            assert!(
+                matches!(command, HwCommand::Redraw),
+                "the ambient poll requests only redraws"
+            );
+            redraws += 1;
+        }
+        assert_eq!(redraws, expected);
+    }
+
+    /// The state the stub starts with, with `playing` and `lighting_25d` flipped.
+    fn playing_no_lighting() -> serde_json::Value {
+        serde_json::json!({
+            "mode": "setup",
+            "playing": true,
+            "lighting_25d": false,
+            "puppet_25d": false,
+        })
+    }
+
+    #[test]
+    fn framebuffer_reflects_bound_bridge_state() {
+        let stub = PrismforgeBridgeStub::spawn();
+        let (ctrl, _obs, _tmp) = controller_with_bridges(&prismforge_profile(), &stub);
+        let playing = |ctrl: &ConsoleController| ctrl.live_state(Some("prismforge:playing"));
+        assert!(
+            poll_until(&ctrl, || playing(&ctrl).is_some()),
+            "the bridge connects and reports its state"
+        );
+
+        // playing = false, lighting_25d = true, then the reverse.
+        let before = framebuffer_packets(&ctrl);
+        assert_eq!(before.len(), 23);
+        stub.set_state(playing_no_lighting());
+        assert!(
+            poll_until(&ctrl, || playing(&ctrl).as_deref() == Some("true")),
+            "the bridge's new state is adopted"
+        );
+        let after = framebuffer_packets(&ctrl);
+
+        assert!(
+            !shows_the_same(&before[0], &after[0]),
+            "the Play / Pause tile is bound live and lit to `playing`"
+        );
+        assert!(
+            !shows_the_same(&before[1], &after[1]),
+            "the 2.5D Light tile is bound lit to `lighting_25d`"
+        );
+        for tile in 2..12 {
+            assert!(
+                shows_the_same(&before[tile], &after[tile]),
+                "tile {tile} has no binding and must not change"
+            );
+        }
+    }
+
+    #[test]
+    fn unconnected_bridge_leaves_bound_tiles_as_they_were() {
+        // A binding whose bridge is not connected resolves to nothing: the tile
+        // is drawn exactly as an unbound one.
+        let stub = PrismforgeBridgeStub::spawn();
+        let (ctrl, _obs, _tmp) = controller_with_bridges(&prismforge_profile(), &stub);
+
+        let packets = framebuffer_packets(&ctrl);
+        assert!(shows_the_same(&packets[0], &packets[2]));
+        assert!(shows_the_same(&packets[1], &packets[2]));
+    }
+
+    #[test]
+    fn a_change_to_a_bound_bridge_value_requests_a_redraw() {
+        let stub = PrismforgeBridgeStub::spawn();
+        let (ctrl, _obs, _tmp) = controller_with_bridges(&prismforge_profile(), &stub);
+        let (tx, rx) = mpsc::channel();
+        ctrl.inner.lock().unwrap().hw_tx = Some(tx);
+        let playing = |ctrl: &ConsoleController| ctrl.live_state(Some("prismforge:playing"));
+
+        // The first snapshot gives the bound tiles a state to show.
+        assert!(poll_until(&ctrl, || playing(&ctrl).is_some()));
+        assert_only_redraws(&rx, 1);
+
+        // A change to a bound value: one redraw, however many polls it took to arrive.
+        stub.set_state(playing_no_lighting());
+        assert!(poll_until(&ctrl, || playing(&ctrl).as_deref() == Some("true")));
+        assert_only_redraws(&rx, 1);
+
+        // A change to a value no tile is bound to leaves the display alone.
+        let mut unrelated = playing_no_lighting();
+        unrelated["unrelated"] = serde_json::json!(1);
+        stub.set_state(unrelated);
+        let adopted = |ctrl: &ConsoleController| {
+            ctrl.inner.lock().unwrap().bridges["prismforge"].get_u64("unrelated") == Some(1)
+        };
+        assert!(poll_until(&ctrl, || adopted(&ctrl)));
+        let _ = ctrl.poll_ambient_alerts(Instant::now());
+        assert_only_redraws(&rx, 0);
     }
 
     /// A keyboard step, as the shipped profiles write their keystroke fallbacks.

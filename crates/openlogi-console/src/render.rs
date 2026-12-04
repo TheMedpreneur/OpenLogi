@@ -158,20 +158,52 @@ pub fn render_png_to_rgb565(
     quantize_rgb565_dithered(&resized, width, height, endian)
 }
 
+/// The two bytes one RGB565 pixel of this colour takes in a buffer of `endian`.
+fn rgb565_pair(r: u8, g: u8, b: u8, endian: PixelEndian) -> [u8; 2] {
+    let v = (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3);
+    match endian {
+        PixelEndian::Le => v.to_le_bytes(),
+        PixelEndian::Be => v.to_be_bytes(),
+    }
+}
+
 /// Solid-color RGB565 tile fill (used for blank/unassigned cells or live indicators).
 #[must_use]
 pub fn solid_rgb565(r: u8, g: u8, b: u8, width: u16, height: u16, endian: PixelEndian) -> Vec<u8> {
-    let v = (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3);
-    let pair = match endian {
-        PixelEndian::Le => v.to_le_bytes(),
-        PixelEndian::Be => v.to_be_bytes(),
-    };
+    let pair = rgb565_pair(r, g, b, endian);
     let pixels = usize::from(width) * usize::from(height);
     let mut out = Vec::with_capacity(pixels * 2);
     for _ in 0..pixels {
         out.extend_from_slice(&pair);
     }
     out
+}
+
+/// Fill one rectangle of an RGB565 buffer with a single colour.
+///
+/// `rect` is `[x, y, width, height]` in pixels of the `width` × `height` buffer;
+/// whatever lies outside the buffer is left alone. This is what a tile's `lit`
+/// frame and `live` badge are painted with, over its face.
+pub fn fill_rect_rgb565(
+    pixels: &mut [u8],
+    width: u16,
+    height: u16,
+    endian: PixelEndian,
+    rect: [u16; 4],
+    rgb: [u8; 3],
+) {
+    let [x, y, w, h] = rect;
+    let pair = rgb565_pair(rgb[0], rgb[1], rgb[2], endian);
+    let cols = usize::from(x.min(width))..usize::from(x.saturating_add(w).min(width));
+    let rows = usize::from(y.min(height))..usize::from(y.saturating_add(h).min(height));
+    for row in rows {
+        for col in cols.clone() {
+            let at = (row * usize::from(width) + col) * 2;
+            if let Some(pixel) = pixels.get_mut(at..at + 2) {
+                pixel.copy_from_slice(&pair);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -192,5 +224,59 @@ mod tests {
         let buf = solid_rgb565(255, 0, 0, 80, 80, PixelEndian::Le);
         assert_eq!(buf.len(), 80 * 80 * 2);
         assert_eq!(&buf[0..2], &[0x00, 0xF8]);
+    }
+
+    #[test]
+    fn fill_rect_paints_only_the_requested_rectangle() {
+        // A 4×2 black buffer, little-endian.
+        let mut pixels = solid_rgb565(0, 0, 0, 4, 2, PixelEndian::Le);
+        let black = rgb565_pair(0, 0, 0, PixelEndian::Le);
+        let white = rgb565_pair(255, 255, 255, PixelEndian::Le);
+        let red = rgb565_pair(255, 0, 0, PixelEndian::Le);
+
+        // Pixels (1,0) and (2,0) only.
+        fill_rect_rgb565(
+            &mut pixels,
+            4,
+            2,
+            PixelEndian::Le,
+            [1, 0, 2, 1],
+            [255, 255, 255],
+        );
+        let row: Vec<[u8; 2]> = (0..8).map(|i| [pixels[2 * i], pixels[2 * i + 1]]).collect();
+        assert_eq!(row[0], black);
+        assert_eq!(row[1], white);
+        assert_eq!(row[2], white);
+        assert_eq!(row[3], black);
+        assert_eq!(&row[4..], &[black; 4]);
+
+        // A rectangle running off the edge paints only what lies inside.
+        fill_rect_rgb565(
+            &mut pixels,
+            4,
+            2,
+            PixelEndian::Le,
+            [3, 1, 5, 5],
+            [255, 0, 0],
+        );
+        let row: Vec<[u8; 2]> = (0..8).map(|i| [pixels[2 * i], pixels[2 * i + 1]]).collect();
+        assert_eq!(row[0], black);
+        assert_eq!(row[1], white);
+        assert_eq!(row[2], white);
+        assert_eq!(row[3], black);
+        assert_eq!(&row[4..7], &[black; 3]);
+        assert_eq!(row[7], red);
+
+        // Outside the buffer altogether: nothing changes.
+        let before = pixels.clone();
+        fill_rect_rgb565(
+            &mut pixels,
+            4,
+            2,
+            PixelEndian::Le,
+            [4, 2, 3, 3],
+            [0, 255, 0],
+        );
+        assert_eq!(pixels, before);
     }
 }
