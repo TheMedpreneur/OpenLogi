@@ -28,21 +28,31 @@ pub enum DeviceEvent {
         y: u16,
         id: u8,
     },
-    /// Capacitive touch strip event (top edge of main display on Loupedeck CT).
+    /// Capacitive touch strip event (the undrawn margin above the top tile row of
+    /// the Loupedeck CT main display).
     ///
-    /// The CT does not emit a distinct event header for the strip; it reports touches
-    /// on the main display (headers 0x4D/0x6D) with Y coordinates in the top ~40px band.
-    /// This variant is emitted by `DeviceEvent::parse` when a grid touch has
-    /// `y < STRIP_Y_THRESHOLD`. The threshold matches the CT's physical strip height
-    /// (approximately 40px of the 260px main display height).
+    /// The CT does not emit a distinct event header for a strip; it reports touches
+    /// on the main display (headers 0x4D/0x6D). This variant is emitted by
+    /// `DeviceEvent::parse` when a grid touch has `y < STRIP_Y_THRESHOLD`. The
+    /// threshold is [`MAIN_GRID_TOP_Y`], the first row any tile is drawn on, so the
+    /// band is only the margin no tile occupies and never part of a tile.
     TouchStrip { phase: TouchPhase, x: u16, id: u8 },
 }
 
+/// Y coordinate of the top edge of the first tile row on the CT main display.
+///
+/// `openlogi-agent-core` draws the top tile row starting at this row. The touch
+/// strip heuristic in [`DeviceEvent::parse`] treats only the rows above it as
+/// strip, so this constant is the single place the two agree on.
+pub const MAIN_GRID_TOP_Y: u16 = 5;
+
 /// Y-coordinate threshold (exclusive) below which a main-display touch is classified
-/// as a touch-strip touch. The Loupedeck CT main display is 260px tall; the top
-/// capacitive strip occupies roughly the first 40px. Touches with `y < 40` are
-/// treated as strip interactions.
-const STRIP_Y_THRESHOLD: u16 = 40;
+/// as a touch-strip touch.
+///
+/// It is the top edge of the drawn tile grid: tiles fill the display from
+/// [`MAIN_GRID_TOP_Y`] down, so the strip is the margin above them and nothing
+/// else. A wider band would sit on top of tiles 0-3 and swallow their touches.
+const STRIP_Y_THRESHOLD: u16 = MAIN_GRID_TOP_Y;
 
 /// Errors when parsing an unsolicited device frame (`transaction == 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -89,8 +99,9 @@ impl DeviceEvent {
                 } else {
                     TouchPhase::End
                 };
-                // Heuristic: the CT does not emit a dedicated strip header; touches in the
-                // top STRIP_Y_THRESHOLD pixels of the main display are classified as strip.
+                // Heuristic: the CT does not emit a dedicated strip header; touches in
+                // the margin above the drawn tile grid (y < STRIP_Y_THRESHOLD) are
+                // classified as strip.
                 if y < STRIP_Y_THRESHOLD {
                     Ok(Self::TouchStrip { phase, x, id })
                 } else {
@@ -171,8 +182,8 @@ mod tests {
 
     #[test]
     fn touch_strip_parses_when_y_below_threshold() {
-        // y = 0x0020 = 32 (< 40) -> strip
-        let payload = [0x00, 0x01, 0x2C, 0x00, 0x20, 0x05];
+        // y = 0x0004 = 4 (< 5): inside the margin above the top tile row -> strip
+        let payload = [0x00, 0x01, 0x2C, 0x00, 0x04, 0x05];
         assert_eq!(
             DeviceEvent::parse(0x4D, &payload).unwrap(),
             DeviceEvent::TouchStrip {
@@ -181,7 +192,7 @@ mod tests {
                 id: 5,
             }
         );
-        // y = 0x0020 = 32, header 0x6D (End) -> strip End
+        // y = 4, header 0x6D (End) -> strip End
         assert_eq!(
             DeviceEvent::parse(0x6D, &payload).unwrap(),
             DeviceEvent::TouchStrip {
@@ -193,16 +204,50 @@ mod tests {
     }
 
     #[test]
+    fn top_tile_row_touches_are_grid_touches_not_strip() {
+        // The top tile row is drawn from `MAIN_GRID_TOP_Y` (5) down to 85. A touch
+        // anywhere inside it belongs to the tile: classifying it as strip steals
+        // the top of tiles 0-3.
+        for y in [5u16, 20, 39, 84] {
+            let payload = [
+                0x00,
+                0x00,
+                0x64,
+                u8::try_from(y >> 8).unwrap(),
+                u8::try_from(y & 0xFF).unwrap(),
+                0x05,
+            ];
+            for header in [0x4D, 0x6D] {
+                assert_eq!(
+                    DeviceEvent::parse(header, &payload).unwrap(),
+                    DeviceEvent::Touch {
+                        phase: if header == 0x4D {
+                            TouchPhase::Move
+                        } else {
+                            TouchPhase::End
+                        },
+                        wheel: false,
+                        x: 100,
+                        y,
+                        id: 5,
+                    },
+                    "y={y} header={header:#04x} lies inside the drawn top tile row"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn touch_strip_y_at_threshold_is_regular_touch() {
-        // y = 0x0028 = 40 (== threshold) -> regular grid touch
-        let payload = [0x00, 0x01, 0x2C, 0x00, 0x28, 0x05];
+        // y = 0x0005 = 5 (== threshold, the top tile row's first row) -> regular grid touch
+        let payload = [0x00, 0x01, 0x2C, 0x00, 0x05, 0x05];
         assert!(matches!(
             DeviceEvent::parse(0x4D, &payload).unwrap(),
             DeviceEvent::Touch {
                 phase: TouchPhase::Move,
                 wheel: false,
                 x: 300,
-                y: 40,
+                y: 5,
                 id: 5,
             }
         ));
@@ -210,7 +255,7 @@ mod tests {
 
     #[test]
     fn touch_strip_y_above_threshold_is_regular_touch() {
-        // y = 0x005A = 90 (> 40) -> regular grid touch
+        // y = 0x005A = 90 (> 5) -> regular grid touch
         let payload = [0x00, 0x01, 0x2C, 0x00, 0x5A, 0x03];
         assert!(matches!(
             DeviceEvent::parse(0x4D, &payload).unwrap(),

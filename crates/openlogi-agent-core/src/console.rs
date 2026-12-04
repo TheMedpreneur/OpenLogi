@@ -679,6 +679,7 @@ impl ConsoleController {
     ) {
         use openlogi_console::commands::Command;
         use openlogi_console::display::DisplayQuad;
+        use openlogi_console::events::MAIN_GRID_TOP_Y;
         use openlogi_console::models::PixelEndian;
         use openlogi_console::render::{render_png_to_rgb565, solid_rgb565};
 
@@ -702,10 +703,11 @@ impl ConsoleController {
         let (store, profile, ws_idx, brightness) = snapshot;
         let ws = profile.workspaces.get(ws_idx).cloned().unwrap_or_default();
 
-        // 12 central 80×80 LCD grid tiles (LE RGB565 on DisplayQuad::Main)
+        // 12 central 80×80 LCD grid tiles (LE RGB565 on DisplayQuad::Main), drawn
+        // from `MAIN_GRID_TOP_Y` down so the touch-strip band stays above them.
         for cell in 0..12usize {
             let x = u16::try_from(65 + (cell % 4) * 90).unwrap_or(65);
-            let y = u16::try_from(5 + (cell / 4) * 90).unwrap_or(5);
+            let y = MAIN_GRID_TOP_Y + u16::try_from((cell / 4) * 90).unwrap_or(0);
             let pixels = ws
                 .cells
                 .get(cell)
@@ -1711,6 +1713,82 @@ mod tests {
         );
 
         assert_eq!(ctrl.inner.lock().unwrap().workspace, initial_workspace);
+    }
+
+    /// A real `0x6D` (touch end) frame payload for a main-display touch, run
+    /// through the production parser.
+    fn touch_end_event(x: u16, y: u16) -> openlogi_console::events::DeviceEvent {
+        let payload = [
+            0x00,
+            u8::try_from(x >> 8).unwrap(),
+            u8::try_from(x & 0xFF).unwrap(),
+            u8::try_from(y >> 8).unwrap(),
+            u8::try_from(y & 0xFF).unwrap(),
+            0x05,
+        ];
+        openlogi_console::events::DeviceEvent::parse(0x6D, &payload).unwrap()
+    }
+
+    /// A profile whose twelve tiles each switch to the next workspace.
+    fn every_tile_switches_workspace_profile() -> ConsoleProfile {
+        ConsoleProfile {
+            id: "top-row".into(),
+            name: "Top Row".into(),
+            home_workspace: 0,
+            workspaces: vec![
+                openlogi_console::profile::WorkspaceDef {
+                    name: "One".into(),
+                    cells: vec![
+                        control_with_steps(vec![ConsoleStep::Workspace {
+                            target: "next".into(),
+                        }]);
+                        12
+                    ],
+                    ..Default::default()
+                },
+                openlogi_console::profile::WorkspaceDef {
+                    name: "Two".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn touches_anywhere_in_the_top_tile_row_fire_the_tile() {
+        let profile = every_tile_switches_workspace_profile();
+        let runtime = test_action_runtime();
+
+        // Tiles 0-3 are drawn at y 5..85. A touch anywhere in that band, in each
+        // tile's touch column, must run the tile's steps; none of it is strip.
+        for (cell, x) in [80u16, 200, 300, 400].iter().enumerate() {
+            for y in [5u16, 20, 39, 84] {
+                let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+                ctrl.handle_device_event(&touch_end_event(*x, y), &runtime.dispatcher());
+                assert_eq!(
+                    ctrl.inner.lock().unwrap().workspace,
+                    1,
+                    "tile {cell} at x={x} y={y} must fire"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_undrawn_margin_above_the_top_tile_row_is_strip() {
+        let profile = every_tile_switches_workspace_profile();
+        let runtime = test_action_runtime();
+
+        // y 0..4 is the margin above the drawn top tile row: the strip band.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+        ctrl.handle_device_event(&touch_end_event(80, 4), &runtime.dispatcher());
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 0);
+
+        // y = 5 is the first drawn row of the tile and already belongs to it.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+        ctrl.handle_device_event(&touch_end_event(80, 5), &runtime.dispatcher());
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
     }
 
     #[test]
