@@ -106,6 +106,9 @@ pub struct Enumerator {
     /// Whether the most recent pass needs a bounded fast follow-up to advance
     /// ledger/channel/cache grace or retry a failed open.
     retry_needed_last_tick: bool,
+    /// The nodes whose channels the most recent pass retired for failing
+    /// probes, in the order it retired them.
+    evicted_channels_last_tick: Vec<NodeId>,
     /// Coalesced lifecycle-event sink installed on newly opened channels.
     event_notifier: Option<EventNotifier>,
     /// The timeouts every pass's probes run under.
@@ -368,6 +371,23 @@ impl Enumerator {
         self.channels.has_replacement()
     }
 
+    /// The nodes whose channels the most recent pass retired for failing
+    /// probes, in the order it retired them. Empty before the first pass and
+    /// on a pass that retired nothing. Like [`Self::replaced_channels_last_tick`],
+    /// it is reset when a pass prepares its nodes.
+    ///
+    /// This is the path a node takes when its probe keeps failing: its channel
+    /// is retired and reopened, pass after pass, while the published inventory
+    /// replays the node as online, so neither the inventory nor
+    /// [`Self::replaced_channels_last_tick`] shows the loop. Reporting each
+    /// retirement lets the agent count a node's retire/reopen cycles itself.
+    /// Only failing probes are reported: a channel retired because capture
+    /// reported it dead, or because its node went away, is not.
+    #[must_use]
+    pub fn evicted_channels_last_tick(&self) -> &[NodeId] {
+        &self.evicted_channels_last_tick
+    }
+
     /// An enumerator that walks `backend` — this host's HID stack, a scripted
     /// device tree in tests, or another host's.
     #[must_use]
@@ -385,6 +405,7 @@ impl Enumerator {
             cache_dirty: false,
             open_failures_last_tick: false,
             retry_needed_last_tick: false,
+            evicted_channels_last_tick: Vec::new(),
             event_notifier: None,
             timeouts: ProbeTimeouts::DEFAULT,
         }
@@ -471,6 +492,7 @@ impl Enumerator {
         candidates: Vec<NodeInfo>,
     ) -> PreparedNodes {
         self.channels.begin_pass();
+        self.evicted_channels_last_tick.clear();
         self.retire_reported_channels();
         let mut active = Vec::new();
         let mut seen_nodes = HashSet::new();
@@ -715,6 +737,7 @@ impl Enumerator {
                 }
                 if self.channels.evict(&node) {
                     self.ledger.record_eviction(&node);
+                    self.evicted_channels_last_tick.push(node.clone());
                     warn!("node probe keeps failing — retiring its channel before reopen");
                 }
             } else if let Some(registry) = &self.registry {
