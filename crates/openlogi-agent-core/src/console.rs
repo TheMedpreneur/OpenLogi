@@ -8,7 +8,7 @@
 //! - Localhost TCP app bridges (Blender `:47710`, Unreal `:47711`, Prismfield `:47712`)
 //!   with rising-edge haptic fan-out to both the console and haptic-capable OpenLogi mice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use openlogi_console::bridge::{AlertBuzzer, BridgeClient, BridgeEndpoint, load_or_create_token};
 use openlogi_console::commands::VibratePattern;
 use openlogi_console::discovery::ConsoleModel;
-use openlogi_console::models::{button_name, descriptor_for};
+use openlogi_console::models::{button_name, descriptor_for, page_button_name};
 use openlogi_console::profile::{
-    ConsoleProfile, ConsoleStep, ConsoleStore, ControlDef, normalize_app,
+    ConsoleProfile, ConsoleStep, ConsoleStore, ControlDef, TouchStripDef, normalize_app,
 };
 use openlogi_core::app::ForegroundApp;
 use openlogi_core::binding::Action;
@@ -28,6 +28,13 @@ use openlogi_ipc::{ConsoleBridgeSnapshot, ConsoleInputEvent, ObservedConsole};
 use tracing::{debug, info, warn};
 
 use crate::observable::ObservableState;
+
+/// How long a press must be held before it counts as a long press.
+const LONG_PRESS_AFTER: Duration = Duration::from_millis(500);
+
+/// How much further a dial must turn to earn one more step of acceleration,
+/// counted in the event's `delta`. A single detent (`|delta| = 1`) stays one step.
+const ACCEL_DELTA_PER_STEP: u8 = 16;
 
 /// Haptic pulse request emitted when an ambient bridge alert counter rises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +71,83 @@ struct ConsoleInner {
     prismfield_needs_you: u64,
     first_prismfield_poll: bool,
     hw_tx: Option<mpsc::Sender<HwCommand>>,
+    /// When the press currently held on each control started, by [`PressKey`].
+    press_started: BTreeMap<PressKey, Instant>,
+    /// Toggle controls (`toggle` + `off_steps`) whose latch is on, by control key.
+    toggled_on: BTreeSet<String>,
+    /// How long a press must be held to run a control's `long` steps.
+    long_press_after: Duration,
+}
+
+/// Identifies the press a start time belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PressKey {
+    /// A physical button, by control id.
+    Button(u8),
+    /// A touch on the main display, by touch id.
+    Touch(u8),
+    /// A touch on the strip, by touch id.
+    Strip(u8),
+}
+
+/// What one physical button event runs.
+#[derive(Debug)]
+enum ButtonPress {
+    /// The button's short-press behaviour.
+    Short,
+    /// These long-press steps: the button was held long enough.
+    Long(Vec<ConsoleStep>),
+    /// Nothing: the press is still held, or it is a release nobody waits for.
+    Held,
+}
+
+/// The press behaviour a control's binding defines, as tiles, round and page
+/// buttons, and the touch strip all define it.
+#[derive(Debug, Clone, Copy, Default)]
+struct PressBinding<'a> {
+    /// Steps of a short press; for a toggle, the steps that switch it on.
+    steps: &'a [ConsoleStep],
+    toggle: bool,
+    /// The steps that switch a toggle off.
+    off_steps: &'a [ConsoleStep],
+    /// Steps of a long press.
+    long: &'a [ConsoleStep],
+}
+
+impl<'a> From<&'a ControlDef> for PressBinding<'a> {
+    fn from(binding: &'a ControlDef) -> Self {
+        Self {
+            steps: &binding.steps,
+            toggle: binding.toggle,
+            off_steps: &binding.off_steps,
+            long: &binding.long,
+        }
+    }
+}
+
+impl<'a> From<&'a TouchStripDef> for PressBinding<'a> {
+    fn from(binding: &'a TouchStripDef) -> Self {
+        Self {
+            steps: &binding.steps,
+            toggle: binding.toggle,
+            off_steps: &binding.off_steps,
+            long: &binding.long,
+        }
+    }
+}
+
+/// How long the press recorded under `key` has been held, and forget it.
+fn take_held(guard: &mut ConsoleInner, key: PressKey) -> Option<Duration> {
+    guard
+        .press_started
+        .remove(&key)
+        .map(|start| start.elapsed())
+}
+
+/// How many times one turn of an accelerating dial runs its steps: one step,
+/// and one more for every further [`ACCEL_DELTA_PER_STEP`] of `delta`.
+fn accel_repeats(delta: i8) -> usize {
+    1 + usize::from(delta.unsigned_abs() / ACCEL_DELTA_PER_STEP)
 }
 
 /// Thread-safe handle owned by the agent server and orchestrator.
@@ -132,6 +216,9 @@ impl ConsoleController {
             prismfield_needs_you: 0,
             first_prismfield_poll: true,
             hw_tx: None,
+            press_started: BTreeMap::new(),
+            toggled_on: BTreeSet::new(),
+            long_press_after: LONG_PRESS_AFTER,
         };
         let controller = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -797,11 +884,183 @@ impl ConsoleController {
             } else {
                 guard.connected_serial = serial;
                 guard.connected_model = model;
+                // A new link has no press still held from the old one.
+                guard.press_started.clear();
                 true
             }
         };
         if changed {
             self.publish_snapshot();
+        }
+    }
+
+    /// Run `read` under the state lock; `None` when the lock is poisoned.
+    fn with_state<T>(&self, read: impl FnOnce(&mut ConsoleInner) -> T) -> Option<T> {
+        let mut guard = self.inner.lock().ok()?;
+        Some(read(&mut guard))
+    }
+
+    /// The key a control's toggle latch is kept under: the latch belongs to the
+    /// control of one workspace of one profile, not to the tile index alone.
+    fn toggle_key(guard: &ConsoleInner, control: &str) -> String {
+        let profile = guard
+            .active_profile_idx
+            .and_then(|i| guard.profiles.get(i))
+            .map_or("", |p| p.id.as_str());
+        format!("{profile}/{}/{}", guard.workspace, control)
+    }
+
+    /// Decide what one physical button event runs.
+    ///
+    /// A button whose binding has `long` steps waits for its release: the press
+    /// edge only starts the clock, and the release runs the long steps when the
+    /// button was held at least `long_press_after`, or the button's short-press
+    /// behaviour otherwise. A button without `long` steps runs its short-press
+    /// behaviour on the press edge exactly as before, and its release runs
+    /// nothing.
+    fn button_press(&self, control: u8, down: bool) -> ButtonPress {
+        let now = Instant::now();
+        let key = PressKey::Button(control);
+        self.with_state(|g| {
+            let long: Vec<ConsoleStep> = if (0x07..=0x0E).contains(&control) {
+                let page = usize::from(control - 0x07);
+                let page_name = page_button_name(control)
+                    .map_or_else(|| format!("page-{}", page + 1), str::to_string);
+                Self::page_button_binding(g, &page_name).map_or_else(Vec::new, |b| b.long.clone())
+            } else if (1..=6).contains(&control) {
+                // Knob presses have no long-press binding.
+                Vec::new()
+            } else {
+                Self::round_button_binding(g, control).map_or_else(Vec::new, |b| b.long.clone())
+            };
+            if long.is_empty() {
+                return if down {
+                    ButtonPress::Short
+                } else {
+                    ButtonPress::Held
+                };
+            }
+            if down {
+                g.press_started.insert(key, now);
+                return ButtonPress::Held;
+            }
+            let held_long = g
+                .press_started
+                .remove(&key)
+                .is_some_and(|start| now.saturating_duration_since(start) >= g.long_press_after);
+            if held_long {
+                ButtonPress::Long(long)
+            } else {
+                ButtonPress::Short
+            }
+        })
+        .unwrap_or(if down {
+            ButtonPress::Short
+        } else {
+            ButtonPress::Held
+        })
+    }
+
+    /// A page button's short press.
+    ///
+    /// Page buttons (0x07..=0x0E) take a profile binding keyed `"page-1"`..`"page-8"`,
+    /// workspace-level before profile-level. A binding with short-press steps
+    /// replaces the default workspace switch; one with nothing for a short press
+    /// leaves the switch in place. The lookup does not depend on `keys_live`: a
+    /// report-only press on a bound page button does nothing rather than running
+    /// the switch the binding replaced.
+    fn press_page_button(&self, control: u8, dispatcher: &crate::runtime::ActionDispatcher) {
+        let page = usize::from(control - 0x07);
+        let page_name =
+            page_button_name(control).map_or_else(|| format!("page-{}", page + 1), str::to_string);
+        let bound = self
+            .with_state(|g| {
+                Self::page_button_binding(g, &page_name)
+                    .filter(|b| !b.steps.is_empty())
+                    .map(|b| (b.clone(), Self::toggle_key(g, &page_name)))
+            })
+            .flatten();
+        match bound {
+            // Nothing bound for this page button: the default workspace switch.
+            None => {
+                let _ = self.set_workspace(page);
+            }
+            Some((binding, toggle_key)) => {
+                self.run_press(PressBinding::from(&binding), &toggle_key, None, dispatcher);
+            }
+        }
+    }
+
+    /// A round button's (or any other physical button's) short press.
+    fn press_round_button(&self, control: u8, dispatcher: &crate::runtime::ActionDispatcher) {
+        let bound = self
+            .with_state(|g| {
+                Self::round_button_binding(g, control)
+                    .map(|b| (b.clone(), Self::toggle_key(g, &format!("button/{control}"))))
+            })
+            .flatten();
+        if let Some((binding, toggle_key)) = bound {
+            self.run_press(PressBinding::from(&binding), &toggle_key, None, dispatcher);
+        }
+    }
+
+    /// The binding a round button resolves to.
+    ///
+    /// Round-button bindings are keyed by name in real profiles
+    /// (`[buttons.fn-left]`); legacy profiles key them by the numeric control
+    /// index, so the name is tried first, then the number: workspace name,
+    /// workspace number, profile name, profile number.
+    fn round_button_binding(guard: &ConsoleInner, control: u8) -> Option<&ControlDef> {
+        let numeric = control.to_string();
+        let key_id = button_name(control).unwrap_or(&numeric);
+        let profile = guard
+            .active_profile_idx
+            .and_then(|i| guard.profiles.get(i))?;
+        let ws = profile.workspaces.get(guard.workspace);
+        ws.and_then(|w| w.buttons.get(key_id).or_else(|| w.buttons.get(&numeric)))
+            .or_else(|| {
+                profile
+                    .buttons
+                    .get(key_id)
+                    .or_else(|| profile.buttons.get(&numeric))
+            })
+    }
+
+    /// Run what a press of the control bound to `binding` does.
+    ///
+    /// A press held at least `long_press_after` (`held`) runs the binding's
+    /// `long` steps when it has any. Every other press is a short press: for a
+    /// `toggle` binding with `off_steps` it alternates between `steps` and
+    /// `off_steps`, remembered under `toggle_key`; otherwise it runs `steps`.
+    /// Nothing runs, and no toggle latch moves, while presses are report-only.
+    fn run_press(
+        &self,
+        binding: PressBinding<'_>,
+        toggle_key: &str,
+        held: Option<Duration>,
+        dispatcher: &crate::runtime::ActionDispatcher,
+    ) {
+        let steps: Option<Vec<ConsoleStep>> = {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
+            if !g.keys_live {
+                None
+            } else if held.is_some_and(|h| h >= g.long_press_after) && !binding.long.is_empty() {
+                Some(binding.long.to_vec())
+            } else if binding.toggle && !binding.off_steps.is_empty() {
+                if g.toggled_on.remove(toggle_key) {
+                    Some(binding.off_steps.to_vec())
+                } else {
+                    g.toggled_on.insert(toggle_key.to_string());
+                    Some(binding.steps.to_vec())
+                }
+            } else {
+                Some(binding.steps.to_vec())
+            }
+        };
+        if let Some(steps) = steps {
+            self.execute_steps(&steps, dispatcher);
         }
     }
 
@@ -867,101 +1126,62 @@ impl ConsoleController {
         dispatcher: &crate::runtime::ActionDispatcher,
     ) {
         use openlogi_console::events::{DeviceEvent, TouchPhase};
-        use openlogi_console::models::page_button_name;
 
         match *event {
-            DeviceEvent::Press {
-                control,
-                down: true,
-            } => {
+            DeviceEvent::Press { control, down } => {
+                // A button with `long` steps acts when it is released (see
+                // `button_press`); every other button acts on its press edge, as
+                // it always has.
+                let press = self.button_press(control, down);
                 if (0x07..=0x0E).contains(&control) {
-                    // Page buttons (0x07..=0x0E): a profile binding for this page button
-                    // (key "page-1".."page-8", workspace-level before profile-level) replaces
-                    // the default workspace switch — but only once it has steps to run, so a
-                    // binding with nothing for a short press leaves the switch in place.
-                    // The lookup does not depend on `keys_live`: a report-only press on a
-                    // bound page button does nothing rather than running the switch the
-                    // binding replaced.
-                    let page = usize::from(control - 0x07);
-                    let page_name = page_button_name(control)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("page-{}", page + 1));
-                    let (keys_live, bound) = self
-                        .inner
-                        .lock()
-                        .map(|g| {
-                            (
-                                g.keys_live,
-                                Self::page_button_binding(&g, &page_name)
-                                    .filter(|b| !b.steps.is_empty())
-                                    .map(|b| b.steps.clone()),
-                            )
-                        })
-                        .unwrap_or((false, None));
-                    self.record_input(ConsoleInputEvent {
-                        kind: "page".into(),
-                        index: page,
-                        how: "press".into(),
-                    });
-                    match bound {
-                        // Nothing bound for this page button: the default workspace switch.
-                        None => {
-                            let _ = self.set_workspace(page);
-                        }
-                        // A bound page button runs its binding, or nothing at all
-                        // while presses are report-only.
-                        Some(steps) => {
-                            if keys_live {
-                                self.execute_steps(&steps, dispatcher);
-                            }
-                        }
+                    if down {
+                        self.record_input(ConsoleInputEvent {
+                            kind: "page".into(),
+                            index: usize::from(control - 0x07),
+                            how: "press".into(),
+                        });
+                    }
+                    if matches!(press, ButtonPress::Short) {
+                        self.press_page_button(control, dispatcher);
+                    } else if let ButtonPress::Long(steps) = press {
+                        self.execute_steps(&steps, dispatcher);
                     }
                 } else if (1..=6).contains(&control) {
                     let idx = usize::from(control - 1);
-                    self.record_input(ConsoleInputEvent {
-                        kind: "knob".into(),
-                        index: idx,
-                        how: "press".into(),
-                    });
-                    let steps = self
-                        .inner
-                        .lock()
-                        .ok()
-                        .filter(|g| g.keys_live)
-                        .and_then(|g| {
-                            let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
-                            let ws = p.workspaces.get(g.workspace)?;
-                            ws.knobs.get(idx).map(|k| k.press.clone())
-                        })
-                        .unwrap_or_default();
-                    self.execute_steps(&steps, dispatcher);
-                } else {
-                    self.record_input(ConsoleInputEvent {
-                        kind: "button".into(),
-                        index: usize::from(control),
-                        how: "press".into(),
-                    });
-                    // Round-button bindings are keyed by name in real profiles
-                    // (`[buttons.fn-left]`); legacy profiles key them by the numeric
-                    // control index, so try the name first and fall back to that.
-                    let numeric = control.to_string();
-                    let key_id = button_name(control).unwrap_or(&numeric);
-                    let steps = self
-                        .inner
-                        .lock()
-                        .ok()
-                        .filter(|g| g.keys_live)
-                        .and_then(|g| {
-                            let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
-                            let ws = p.workspaces.get(g.workspace);
-                            ws.and_then(|w| {
-                                w.buttons.get(key_id).or_else(|| w.buttons.get(&numeric))
+                    if down {
+                        self.record_input(ConsoleInputEvent {
+                            kind: "knob".into(),
+                            index: idx,
+                            how: "press".into(),
+                        });
+                    }
+                    if matches!(press, ButtonPress::Short) {
+                        let steps = self
+                            .inner
+                            .lock()
+                            .ok()
+                            .filter(|g| g.keys_live)
+                            .and_then(|g| {
+                                let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
+                                let ws = p.workspaces.get(g.workspace)?;
+                                ws.knobs.get(idx).map(|k| k.press.clone())
                             })
-                            .or_else(|| p.buttons.get(key_id).or_else(|| p.buttons.get(&numeric)))
-                            .map(|b| b.steps.clone())
-                        })
-                        .unwrap_or_default();
-                    self.execute_steps(&steps, dispatcher);
+                            .unwrap_or_default();
+                        self.execute_steps(&steps, dispatcher);
+                    }
+                } else {
+                    if down {
+                        self.record_input(ConsoleInputEvent {
+                            kind: "button".into(),
+                            index: usize::from(control),
+                            how: "press".into(),
+                        });
+                    }
+                    match press {
+                        ButtonPress::Short => self.press_round_button(control, dispatcher),
+                        ButtonPress::Long(steps) => self.execute_steps(&steps, dispatcher),
+                        ButtonPress::Held => {}
+                    }
                 }
             }
             DeviceEvent::Rotate { control, delta } => {
@@ -973,7 +1193,9 @@ impl ConsoleController {
                     index: idx,
                     how: how.into(),
                 });
-                let steps: Vec<ConsoleStep> = self
+                // One turn of a dial runs its steps once; an accelerating dial
+                // (`accel`) repeats them by how far the turn went.
+                let (steps, accel): (Vec<ConsoleStep>, bool) = self
                     .inner
                     .lock()
                     .ok()
@@ -986,14 +1208,18 @@ impl ConsoleController {
                         } else {
                             ws.knobs.get(idx)?
                         };
-                        Some(if delta < 0 {
+                        let steps = if delta < 0 {
                             dial.left.clone()
                         } else {
                             dial.right.clone()
-                        })
+                        };
+                        Some((steps, dial.accel == Some(true)))
                     })
                     .unwrap_or_default();
-                self.execute_steps(&steps, dispatcher);
+                let repeats = if accel { accel_repeats(delta) } else { 1 };
+                for _ in 0..repeats {
+                    self.execute_steps(&steps, dispatcher);
+                }
             }
             DeviceEvent::Touch {
                 phase: TouchPhase::End,
@@ -1019,11 +1245,25 @@ impl ConsoleController {
                 self.execute_steps(&steps, dispatcher);
             }
             DeviceEvent::Touch {
+                phase: TouchPhase::Move,
+                wheel: false,
+                id,
+                ..
+            } => {
+                // A touch's first move is it going down: the moment a long press
+                // on a tile is measured from.
+                self.with_state(|g| {
+                    g.press_started
+                        .entry(PressKey::Touch(id))
+                        .or_insert_with(Instant::now);
+                });
+            }
+            DeviceEvent::Touch {
                 phase: TouchPhase::End,
                 wheel: false,
                 x,
                 y,
-                ..
+                id,
             } => {
                 let col = usize::from(x / 90).min(3);
                 let row = usize::from(y / 90).min(2);
@@ -1033,41 +1273,57 @@ impl ConsoleController {
                     index: cell,
                     how: "press".into(),
                 });
-                let steps: Vec<ConsoleStep> = self
-                    .inner
-                    .lock()
-                    .ok()
-                    .filter(|g| g.keys_live)
-                    .and_then(|g| {
-                        let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
-                        let ws = p.workspaces.get(g.workspace)?;
-                        ws.cells.get(cell).map(|c| c.steps.clone())
+                let pressed = self
+                    .with_state(|g| {
+                        let held = take_held(g, PressKey::Touch(id));
+                        let tile = g
+                            .active_profile_idx
+                            .and_then(|i| g.profiles.get(i))
+                            .and_then(|p| p.workspaces.get(g.workspace))
+                            .and_then(|ws| ws.cells.get(cell))
+                            .cloned();
+                        tile.map(|tile| (tile, held, Self::toggle_key(g, &format!("cell/{cell}"))))
                     })
-                    .unwrap_or_default();
-                self.execute_steps(&steps, dispatcher);
+                    .flatten();
+                if let Some((tile, held, toggle_key)) = pressed {
+                    self.run_press(PressBinding::from(&tile), &toggle_key, held, dispatcher);
+                }
+            }
+            DeviceEvent::TouchStrip {
+                phase: TouchPhase::Move,
+                id,
+                ..
+            } => {
+                self.with_state(|g| {
+                    g.press_started
+                        .entry(PressKey::Strip(id))
+                        .or_insert_with(Instant::now);
+                });
             }
             DeviceEvent::TouchStrip {
                 phase: TouchPhase::End,
                 x,
-                ..
+                id,
             } => {
                 self.record_input(ConsoleInputEvent {
                     kind: "strip".into(),
                     index: usize::from(x / 90).min(3),
                     how: "press".into(),
                 });
-                let steps: Vec<ConsoleStep> = self
-                    .inner
-                    .lock()
-                    .ok()
-                    .filter(|g| g.keys_live)
-                    .and_then(|g| {
-                        let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
-                        let ws = p.workspaces.get(g.workspace)?;
-                        ws.strip.as_ref().map(|s| s.steps.clone())
+                let pressed = self
+                    .with_state(|g| {
+                        let held = take_held(g, PressKey::Strip(id));
+                        let strip = g
+                            .active_profile_idx
+                            .and_then(|i| g.profiles.get(i))
+                            .and_then(|p| p.workspaces.get(g.workspace))
+                            .and_then(|ws| ws.strip.clone());
+                        strip.map(|strip| (strip, held, Self::toggle_key(g, "strip")))
                     })
-                    .unwrap_or_default();
-                self.execute_steps(&steps, dispatcher);
+                    .flatten();
+                if let Some((strip, held, toggle_key)) = pressed {
+                    self.run_press(PressBinding::from(&strip), &toggle_key, held, dispatcher);
+                }
             }
             _ => {}
         }
@@ -1580,6 +1836,310 @@ mod tests {
         );
     }
 
+    /// `count` workspaces named `w0..`, so that with `next` steps a workspace
+    /// index doubles as a count of the steps that ran.
+    fn step_count_workspaces(count: usize) -> Vec<openlogi_console::profile::WorkspaceDef> {
+        (0..count)
+            .map(|i| openlogi_console::profile::WorkspaceDef {
+                name: format!("w{i}"),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// A profile with `count` workspaces whose first workspace holds `cells`.
+    fn tile_profile(count: usize, cells: Vec<ControlDef>) -> ConsoleProfile {
+        let mut workspaces = step_count_workspaces(count);
+        workspaces[0].cells = cells;
+        ConsoleProfile {
+            id: "press-test".into(),
+            name: "Press Test".into(),
+            home_workspace: 0,
+            workspaces,
+            ..Default::default()
+        }
+    }
+
+    fn set_long_press_after(ctrl: &ConsoleController, after: Duration) {
+        ctrl.inner.lock().unwrap().long_press_after = after;
+    }
+
+    /// A bridge step to the `prismforge` test bridge, so that which of a
+    /// control's steps ran is read straight off the controller's `last_action`
+    /// without moving off the workspace the control lives on.
+    fn bridge_op(op: &str) -> ConsoleStep {
+        ConsoleStep::Bridge {
+            app: "prismforge".into(),
+            op: op.into(),
+            args: serde_json::json!({}),
+            fallback: vec![],
+        }
+    }
+
+    /// A toggle tile whose on- and off-steps are distinct bridge ops.
+    fn toggle_cell() -> ControlDef {
+        ControlDef {
+            toggle: true,
+            steps: vec![bridge_op("on")],
+            off_steps: vec![bridge_op("off")],
+            ..Default::default()
+        }
+    }
+
+    fn last_action(ctrl: &ConsoleController) -> String {
+        ctrl.inner.lock().unwrap().last_action.clone()
+    }
+
+    #[test]
+    fn toggle_tile_alternates_between_its_on_and_off_steps() {
+        let stub = PrismforgeBridgeStub::spawn();
+        let profile = tile_profile(4, vec![toggle_cell()]);
+        let (ctrl, _obs, _tmp) = controller_with_bridges(&profile, &stub);
+        let runtime = test_action_runtime();
+
+        // On, off, on.
+        for expected in ["prismforge: on", "prismforge: off", "prismforge: on"] {
+            ctrl.handle_device_event(&touch_end_event(80, 40), &runtime.dispatcher());
+            assert_eq!(last_action(&ctrl), expected);
+        }
+    }
+
+    #[test]
+    fn toggle_latch_is_per_control_and_untouched_by_report_only_presses() {
+        let stub = PrismforgeBridgeStub::spawn();
+        let profile = tile_profile(4, vec![toggle_cell(), toggle_cell()]);
+        let (ctrl, _obs, _tmp) = controller_with_bridges(&profile, &stub);
+        let runtime = test_action_runtime();
+        let (tile0, tile1) = (touch_end_event(80, 40), touch_end_event(170, 40));
+
+        // Tile 0 goes on.
+        ctrl.handle_device_event(&tile0, &runtime.dispatcher());
+        assert_eq!(last_action(&ctrl), "prismforge: on");
+
+        // A report-only press runs nothing and leaves tile 1's latch off.
+        ctrl.set_keys_live(false).unwrap();
+        ctrl.handle_device_event(&tile1, &runtime.dispatcher());
+        assert_eq!(last_action(&ctrl), "prismforge: on");
+
+        // So tile 1's first live press is still its on-steps, and tile 0 is
+        // still on: its next press is its off-steps.
+        ctrl.set_keys_live(true).unwrap();
+        ctrl.handle_device_event(&tile1, &runtime.dispatcher());
+        assert_eq!(last_action(&ctrl), "prismforge: on");
+        ctrl.handle_device_event(&tile0, &runtime.dispatcher());
+        assert_eq!(last_action(&ctrl), "prismforge: off");
+    }
+
+    #[test]
+    fn toggle_without_off_steps_runs_its_steps_on_every_press() {
+        let stub = PrismforgeBridgeStub::spawn();
+        let cell = ControlDef {
+            toggle: true,
+            steps: vec![bridge_op("on")],
+            ..Default::default()
+        };
+        let profile = tile_profile(4, vec![cell]);
+        let (ctrl, _obs, _tmp) = controller_with_bridges(&profile, &stub);
+        let runtime = test_action_runtime();
+
+        for _ in 0..2 {
+            ctrl.handle_device_event(&touch_end_event(80, 40), &runtime.dispatcher());
+            assert_eq!(last_action(&ctrl), "prismforge: on");
+        }
+    }
+
+    #[test]
+    fn long_only_tile_runs_its_long_steps_only_when_held() {
+        let cell = ControlDef {
+            long: go("next"),
+            ..Default::default()
+        };
+        let runtime = test_action_runtime();
+
+        // Held past the long-press threshold: the long steps run.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&tile_profile(4, vec![cell.clone()]));
+        set_long_press_after(&ctrl, Duration::ZERO);
+        ctrl.handle_device_event(&touch_move_event(80, 40), &runtime.dispatcher());
+        ctrl.handle_device_event(&touch_end_event(80, 40), &runtime.dispatcher());
+        assert_eq!(
+            ctrl.inner.lock().unwrap().workspace,
+            1,
+            "a long press must run the long steps"
+        );
+
+        // A tap: a long-only tile has nothing to run.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&tile_profile(4, vec![cell]));
+        set_long_press_after(&ctrl, Duration::from_secs(3600));
+        ctrl.handle_device_event(&touch_move_event(80, 40), &runtime.dispatcher());
+        ctrl.handle_device_event(&touch_end_event(80, 40), &runtime.dispatcher());
+        assert_eq!(
+            ctrl.inner.lock().unwrap().workspace,
+            0,
+            "a tap must not run the long steps"
+        );
+    }
+
+    #[test]
+    fn tile_with_long_steps_runs_long_when_held_and_short_on_a_tap() {
+        let stub = PrismforgeBridgeStub::spawn();
+        let cell = ControlDef {
+            steps: vec![bridge_op("short")],
+            long: vec![bridge_op("long")],
+            ..Default::default()
+        };
+        let profile = tile_profile(4, vec![cell]);
+        let (ctrl, _obs, _tmp) = controller_with_bridges(&profile, &stub);
+        let runtime = test_action_runtime();
+
+        set_long_press_after(&ctrl, Duration::ZERO);
+        ctrl.handle_device_event(&touch_move_event(80, 40), &runtime.dispatcher());
+        ctrl.handle_device_event(&touch_end_event(80, 40), &runtime.dispatcher());
+        assert_eq!(last_action(&ctrl), "prismforge: long", "a long press");
+
+        set_long_press_after(&ctrl, Duration::from_secs(3600));
+        ctrl.handle_device_event(&touch_move_event(80, 40), &runtime.dispatcher());
+        ctrl.handle_device_event(&touch_end_event(80, 40), &runtime.dispatcher());
+        assert_eq!(last_action(&ctrl), "prismforge: short", "a tap");
+    }
+
+    #[test]
+    fn button_with_long_steps_acts_on_release_by_how_long_it_was_held() {
+        let buttons = BTreeMap::from([(
+            "fn-left".into(),
+            ControlDef {
+                steps: go("next"),
+                long: go("home"),
+                ..Default::default()
+            },
+        )]);
+        let profile = ConsoleProfile {
+            id: "long-button".into(),
+            name: "Long Button".into(),
+            home_workspace: 0,
+            workspaces: step_count_workspaces(4),
+            buttons,
+            ..Default::default()
+        };
+        let runtime = test_action_runtime();
+        let press = |ctrl: &ConsoleController, down: bool| {
+            ctrl.handle_device_event(
+                &openlogi_console::events::DeviceEvent::Press {
+                    control: 0x14,
+                    down,
+                },
+                &runtime.dispatcher(),
+            );
+        };
+
+        // Held past the threshold: only the long steps, once it is released.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+        set_long_press_after(&ctrl, Duration::ZERO);
+        ctrl.set_workspace(2).unwrap();
+        press(&ctrl, true);
+        assert_eq!(
+            ctrl.inner.lock().unwrap().workspace,
+            2,
+            "a button with long steps waits for its release"
+        );
+        press(&ctrl, false);
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 0, "long steps");
+
+        // Released before the threshold: the short steps.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+        set_long_press_after(&ctrl, Duration::from_secs(3600));
+        ctrl.set_workspace(2).unwrap();
+        press(&ctrl, true);
+        press(&ctrl, false);
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 3, "short steps");
+    }
+
+    #[test]
+    fn long_only_page_button_binding_switches_pages_on_a_tap() {
+        let buttons = BTreeMap::from([(
+            "page-3".into(),
+            ControlDef {
+                long: go("home"),
+                ..Default::default()
+            },
+        )]);
+        let profile = ConsoleProfile {
+            id: "page-long".into(),
+            name: "Page Long".into(),
+            home_workspace: 0,
+            workspaces: step_count_workspaces(3),
+            buttons,
+            ..Default::default()
+        };
+        let runtime = test_action_runtime();
+        let press = |ctrl: &ConsoleController, down: bool| {
+            ctrl.handle_device_event(
+                &openlogi_console::events::DeviceEvent::Press {
+                    control: 0x09,
+                    down,
+                },
+                &runtime.dispatcher(),
+            );
+        };
+
+        // A tap is a short press: the binding has no short-press steps, so the
+        // default workspace switch runs.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+        set_long_press_after(&ctrl, Duration::from_secs(3600));
+        ctrl.set_workspace(1).unwrap();
+        press(&ctrl, true);
+        press(&ctrl, false);
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 2, "default switch");
+
+        // Held: the binding's long steps.
+        let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+        set_long_press_after(&ctrl, Duration::ZERO);
+        ctrl.set_workspace(1).unwrap();
+        press(&ctrl, true);
+        press(&ctrl, false);
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 0, "long steps");
+    }
+
+    #[test]
+    fn accel_knob_repeats_its_steps_by_how_far_it_is_turned() {
+        use openlogi_console::profile::DialDef;
+        let mut workspaces = step_count_workspaces(16);
+        workspaces[0].knobs = vec![
+            DialDef {
+                right: go("next"),
+                accel: Some(true),
+                ..Default::default()
+            },
+            DialDef {
+                right: go("next"),
+                ..Default::default()
+            },
+        ];
+        let profile = ConsoleProfile {
+            id: "accel".into(),
+            name: "Accel".into(),
+            home_workspace: 0,
+            workspaces,
+            ..Default::default()
+        };
+        let runtime = test_action_runtime();
+        let turn = |control: u8, delta: i8| {
+            let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+            ctrl.handle_device_event(
+                &openlogi_console::events::DeviceEvent::Rotate { control, delta },
+                &runtime.dispatcher(),
+            );
+            ctrl.inner.lock().unwrap().workspace
+        };
+
+        // One detent is one step, accelerating or not.
+        assert_eq!(turn(1, 1), 1);
+        assert_eq!(turn(2, 1), 1);
+        // A hard turn on the accelerating knob covers one step per further 16 of delta.
+        assert_eq!(turn(1, 127), 8);
+        // Without acceleration a turn is one step however far it goes.
+        assert_eq!(turn(2, 127), 1);
+    }
+
     /// A loopback stand-in for `PrismForgeBridgeServer`: accepts one client, then
     /// answers ops with the CT state snapshot the real bridge pushes.
     struct PrismforgeBridgeStub {
@@ -1985,9 +2545,29 @@ mod tests {
     }
 
     fn go_home() -> Vec<ConsoleStep> {
+        go("home")
+    }
+
+    /// One step: switch to the workspace `target` names.
+    fn go(target: &str) -> Vec<ConsoleStep> {
         vec![ConsoleStep::Workspace {
-            target: "home".into(),
+            target: target.into(),
         }]
+    }
+
+    /// A real `0x4D` (touch move) frame payload for a main-display touch — the
+    /// frame a touch's going down arrives in — through the production parser.
+    /// It carries the same touch id as [`touch_end_event`].
+    fn touch_move_event(x: u16, y: u16) -> openlogi_console::events::DeviceEvent {
+        let payload = [
+            0x00,
+            u8::try_from(x >> 8).unwrap(),
+            u8::try_from(x & 0xFF).unwrap(),
+            u8::try_from(y >> 8).unwrap(),
+            u8::try_from(y & 0xFF).unwrap(),
+            0x05,
+        ];
+        openlogi_console::events::DeviceEvent::parse(0x4D, &payload).unwrap()
     }
 
     #[test]
