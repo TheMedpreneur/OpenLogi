@@ -8,7 +8,7 @@
 //! - Localhost TCP app bridges (Blender `:47710`, Unreal `:47711`, Prismfield `:47712`)
 //!   with rising-edge haptic fan-out to both the console and haptic-capable OpenLogi mice.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -37,6 +37,36 @@ const LONG_PRESS_AFTER: Duration = Duration::from_millis(500);
 /// How much further a dial must turn to earn one more step of acceleration,
 /// counted in the event's `delta`. A single detent (`|delta| = 1`) stays one step.
 const ACCEL_DELTA_PER_STEP: u8 = 16;
+
+/// How far back a console's serial-link drops are counted.
+const PROBE_CYCLE_WINDOW: Duration = Duration::from_secs(600);
+
+/// Serial-link drops of one console inside [`PROBE_CYCLE_WINDOW`] that make
+/// its link unstable.
+const PROBE_CYCLE_THRESHOLD: usize = 5;
+
+/// One console's serial-link drops inside [`PROBE_CYCLE_WINDOW`], and the one
+/// event that crossing [`PROBE_CYCLE_THRESHOLD`] produces.
+///
+/// A link that goes on dropping stays quiet after the crossing: the count never
+/// falls back below the threshold while the drops keep coming, so the event is
+/// aggregated rather than repeated on every reconnect, and only a link that
+/// calmed down can cross again.
+#[derive(Debug, Default)]
+struct ProbeCycleTracker {
+    drops: Vec<Instant>,
+}
+
+impl ProbeCycleTracker {
+    /// Record a drop at `now`. Returns `Some(count)` when this drop is the one
+    /// that crosses the threshold, `None` for every other drop.
+    fn record_drop(&mut self, now: Instant) -> Option<usize> {
+        self.drops.push(now);
+        self.drops
+            .retain(|drop| now.saturating_duration_since(*drop) <= PROBE_CYCLE_WINDOW);
+        (self.drops.len() == PROBE_CYCLE_THRESHOLD).then_some(self.drops.len())
+    }
+}
 
 /// Thickness and colour of the frame drawn around a control whose `lit`
 /// binding is on.
@@ -842,16 +872,12 @@ impl ConsoleController {
             .name("openlogi-console-hw".into())
             .spawn(move || {
                 use openlogi_console::commands::Command;
-                use openlogi_console::device::{Device, DeviceError, Recv};
+                use openlogi_console::device::Device;
                 use openlogi_console::serial::{SerialConnection, find_devices};
                 use std::collections::HashMap;
-                use std::time::Instant;
 
-                // Track consecutive probe retire/reopen cycles per console (by serial).
-                // When a channel exceeds 5 cycles within 10 minutes, surface a WARN event.
-                const PROBE_CYCLE_WINDOW: Duration = Duration::from_secs(600); // 10 minutes
-                const PROBE_CYCLE_THRESHOLD: usize = 5;
-                let mut probe_cycles: HashMap<String, Vec<Instant>> = HashMap::new();
+                // Each console's serial-link drops inside the probe window, by serial.
+                let mut drops = HashMap::<String, ProbeCycleTracker>::new();
 
                 loop {
                     let enabled = controller
@@ -882,72 +908,91 @@ impl ConsoleController {
                     info!(model = found.model.display_name(), %serial, "console connected");
                     controller.set_hardware_connected(Some(serial.clone()), found.model);
                     controller.draw_active_workspace(&mut dev);
-
-                    loop {
-                        while let Ok(cmd) = hw_rx.try_recv() {
-                            let res = match cmd {
-                                HwCommand::SetBrightness(pct) => {
-                                    let level = map_ct_brightness(pct);
-                                    dev.send(Command::SetBrightness(level))
-                                }
-                                HwCommand::SetVibration(pat) => {
-                                    dev.send(Command::SetVibration(pat))
-                                }
-                                HwCommand::Redraw => {
-                                    controller.draw_active_workspace(&mut dev);
-                                    Ok(0)
-                                }
-                            };
-                            if let Err(e) = res {
-                                warn!(error = %e, "console outbound command failed");
-                            }
-                        }
-                        match dev.recv() {
-                            Ok(Recv::Event(ev)) => {
-                                controller.handle_device_event(&ev, &dispatcher);
-                            }
-                            Ok(Recv::Ack { .. }) => {}
-                            Err(DeviceError::Io(ref e))
-                                if e.kind() == std::io::ErrorKind::WouldBlock =>
-                            {
-                                std::thread::sleep(Duration::from_millis(15));
-                            }
-                            Err(
-                                DeviceError::EventParse(_)
-                                | DeviceError::Decode(_)
-                                | DeviceError::UnknownTransaction(_),
-                            ) => {
-                                // Ignore non-fatal status/keepalive frames (e.g. 0x73).
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "console serial link dropped; reconnecting");
-                                // Record this probe cycle for the device.
-                                let now = Instant::now();
-                                let cycles = probe_cycles.entry(serial.clone()).or_default();
-                                cycles.push(now);
-                                // Retain only cycles within the rolling window.
-                                cycles.retain(|&t| {
-                                    now.saturating_duration_since(t) <= PROBE_CYCLE_WINDOW
-                                });
-                                if cycles.len() >= PROBE_CYCLE_THRESHOLD {
-                                    warn!(
-                                        serial = %serial,
-                                        cycles = cycles.len(),
-                                        window_secs = PROBE_CYCLE_WINDOW.as_secs(),
-                                        "console channel probe unstable — {} reopens in {} minutes",
-                                        cycles.len(),
-                                        PROBE_CYCLE_WINDOW.as_secs() / 60
-                                    );
-                                }
-                                break;
-                            }
-                        }
-                    }
+                    controller.run_console_session(
+                        &mut dev,
+                        &serial,
+                        &hw_rx,
+                        &dispatcher,
+                        &mut drops,
+                        &mut |serial, drops| {
+                            warn!(
+                                serial = %serial,
+                                cycles = drops,
+                                window_secs = PROBE_CYCLE_WINDOW.as_secs(),
+                                "console channel probe unstable — {} reopens in {} minutes",
+                                drops,
+                                PROBE_CYCLE_WINDOW.as_secs() / 60
+                            );
+                        },
+                    );
                     controller.set_hardware_connected(None, ConsoleModel::LoupedeckCt);
                     std::thread::sleep(Duration::from_secs(1));
                 }
             })
             .ok();
+    }
+
+    /// Run one console connection until its serial link drops.
+    ///
+    /// Hardware commands queued meanwhile are sent, device events are
+    /// dispatched, and the drop that ends the session is counted for the
+    /// console in `drops`. When a drop makes the console's link unstable (see
+    /// [`ProbeCycleTracker`]), `surface` is called once with the count: the
+    /// caller decides how that is surfaced.
+    fn run_console_session<C: openlogi_console::transport::Connection>(
+        &self,
+        dev: &mut openlogi_console::device::Device<C>,
+        serial: &str,
+        hw_rx: &mpsc::Receiver<HwCommand>,
+        dispatcher: &crate::runtime::ActionDispatcher,
+        drops: &mut HashMap<String, ProbeCycleTracker>,
+        surface: &mut impl FnMut(&str, usize),
+    ) {
+        use openlogi_console::commands::Command;
+        use openlogi_console::device::{DeviceError, Recv};
+
+        loop {
+            while let Ok(cmd) = hw_rx.try_recv() {
+                let res = match cmd {
+                    HwCommand::SetBrightness(pct) => {
+                        let level = map_ct_brightness(pct);
+                        dev.send(Command::SetBrightness(level))
+                    }
+                    HwCommand::SetVibration(pat) => dev.send(Command::SetVibration(pat)),
+                    HwCommand::Redraw => {
+                        self.draw_active_workspace(dev);
+                        Ok(0)
+                    }
+                };
+                if let Err(e) = res {
+                    warn!(error = %e, "console outbound command failed");
+                }
+            }
+            match dev.recv() {
+                Ok(Recv::Event(ev)) => {
+                    self.handle_device_event(&ev, dispatcher);
+                }
+                Ok(Recv::Ack { .. }) => {}
+                Err(DeviceError::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(
+                    DeviceError::EventParse(_)
+                    | DeviceError::Decode(_)
+                    | DeviceError::UnknownTransaction(_),
+                ) => {
+                    // Ignore non-fatal status/keepalive frames (e.g. 0x73).
+                }
+                Err(e) => {
+                    warn!(error = %e, "console serial link dropped; reconnecting");
+                    let tracker = drops.entry(serial.to_string()).or_default();
+                    if let Some(count) = tracker.record_drop(Instant::now()) {
+                        surface(serial, count);
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     fn draw_active_workspace<C: openlogi_console::transport::Connection>(
@@ -3077,120 +3122,114 @@ mod tests {
         assert_eq!(obs.snapshot().consoles[0].workspace_name, "Three");
     }
 
-    /// Unit test for the probe cycle counter logic (extracted from
-    /// `spawn_hardware_loop`). Verifies the rolling window, threshold, and
-    /// that only one WARN is emitted per threshold crossing.
+    /// A console link that is dead: every read fails with something other than
+    /// "nothing waiting", which is what a dropped serial link looks like to the
+    /// device wrapper.
+    struct DeadLink;
+
+    impl openlogi_console::transport::Connection for DeadLink {
+        fn send(&mut self, _data: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn recv(&mut self) -> std::io::Result<Vec<u8>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "serial link dropped",
+            ))
+        }
+    }
+
+    /// One reconnect cycle: connect `serial` and run its session until the
+    /// link drops, recording what the loop surfaces.
+    fn reconnect_once(
+        ctrl: &ConsoleController,
+        runtime: &crate::runtime::ActionRuntime,
+        hw_rx: &mpsc::Receiver<HwCommand>,
+        serial: &str,
+        drops: &mut HashMap<String, ProbeCycleTracker>,
+        surfaced: &mut Vec<(String, usize)>,
+    ) {
+        let mut dev = openlogi_console::device::Device::new(DeadLink);
+        ctrl.run_console_session(
+            &mut dev,
+            serial,
+            hw_rx,
+            &runtime.dispatcher(),
+            drops,
+            &mut |serial, drops| surfaced.push((serial.to_string(), drops)),
+        );
+    }
+
     #[test]
-    fn probe_cycle_counter_tracks_rolling_window_and_threshold() {
-        use std::collections::HashMap;
-        use std::time::{Duration, Instant};
+    fn a_console_that_keeps_dropping_is_surfaced_once_per_threshold_crossing() {
+        let (ctrl, _obs, _tmp) = controller_with_profile(&touch_strip_profile());
+        let runtime = test_action_runtime();
+        let (_hw_tx, hw_rx) = mpsc::channel();
+        let mut drops = HashMap::new();
+        let mut surfaced = Vec::new();
 
-        const PROBE_CYCLE_WINDOW: Duration = Duration::from_secs(600); // 10 minutes
-        const PROBE_CYCLE_THRESHOLD: usize = 5;
-
-        // Simulate the counter logic
-        let mut probe_cycles: HashMap<String, Vec<Instant>> = HashMap::new();
-        let mut warn_count = 0;
-
-        fn record_cycle(
-            cycles: &mut HashMap<String, Vec<Instant>>,
-            serial: &str,
-            now: Instant,
-            window: Duration,
-            threshold: usize,
-        ) -> bool {
-            let entry = cycles.entry(serial.to_string()).or_default();
-            entry.push(now);
-            entry.retain(|&t| now.saturating_duration_since(t) <= window);
-            entry.len() >= threshold
+        // Reconnect cycle after reconnect cycle, each one's link dead on its
+        // first read, well inside the window.
+        let mut surfaced_after_each_cycle = Vec::new();
+        for _ in 0..(2 * PROBE_CYCLE_THRESHOLD) {
+            reconnect_once(&ctrl, &runtime, &hw_rx, "CT-1", &mut drops, &mut surfaced);
+            surfaced_after_each_cycle.push(surfaced.len());
         }
+        let mut expected = vec![0; 2 * PROBE_CYCLE_THRESHOLD];
+        expected[PROBE_CYCLE_THRESHOLD - 1..].fill(1);
+        assert_eq!(
+            surfaced_after_each_cycle, expected,
+            "one event when the drops cross the threshold, then quiet"
+        );
+        assert_eq!(surfaced, [("CT-1".to_string(), PROBE_CYCLE_THRESHOLD)]);
 
-        let base = Instant::now();
-        let serial = "test-serial-123";
+        // Another console is counted on its own.
+        reconnect_once(&ctrl, &runtime, &hw_rx, "CT-2", &mut drops, &mut surfaced);
+        assert_eq!(
+            surfaced.len(),
+            1,
+            "the first drop of another console is not an unstable link"
+        );
+    }
 
-        // First 4 cycles within window — no warning
-        for i in 0..4 {
-            let now = base + Duration::from_secs(i * 30); // 30s apart
-            let warned = record_cycle(
-                &mut probe_cycles,
-                serial,
-                now,
-                PROBE_CYCLE_WINDOW,
-                PROBE_CYCLE_THRESHOLD,
+    /// The tracker under a clock the test moves: drops inside the window cross
+    /// the threshold exactly once, drops that have left the window stop
+    /// counting, and a link that calmed down crosses again.
+    #[test]
+    fn probe_tracker_surfaces_once_per_threshold_crossing() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut tracker = ProbeCycleTracker::default();
+        let crossing = Some(PROBE_CYCLE_THRESHOLD);
+
+        // One drop a second, well inside the window: only the drop that
+        // reaches the threshold is an event.
+        for second in 0..8u64 {
+            assert_eq!(
+                tracker.record_drop(at(second)),
+                (usize::try_from(second).unwrap() + 1 == PROBE_CYCLE_THRESHOLD)
+                    .then_some(PROBE_CYCLE_THRESHOLD),
+                "drop at +{second}s"
             );
-            assert!(!warned, "cycle {} should not warn", i + 1);
         }
 
-        // 5th cycle — should warn once
-        let now = base + Duration::from_secs(4 * 30);
-        let warned = record_cycle(
-            &mut probe_cycles,
-            serial,
-            now,
-            PROBE_CYCLE_WINDOW,
-            PROBE_CYCLE_THRESHOLD,
-        );
-        assert!(warned, "5th cycle should warn");
-        warn_count += 1;
+        // Drops from a moment ago are still inside the window, so a link that
+        // keeps dropping stays above the threshold and is not a new crossing.
+        assert_eq!(tracker.record_drop(at(601)), None);
 
-        // 6th cycle — should warn again (still above threshold)
-        let now = base + Duration::from_secs(5 * 30);
-        let warned = record_cycle(
-            &mut probe_cycles,
-            serial,
-            now,
-            PROBE_CYCLE_WINDOW,
-            PROBE_CYCLE_THRESHOLD,
-        );
-        assert!(warned, "6th cycle should warn");
-        warn_count += 1;
-
-        assert_eq!(warn_count, 2, "two warnings emitted for 5th and 6th cycles");
-
-        // Cycle after window expires — should not warn (all old cycles expired)
-        // Wait for the full window + 1 second after the LAST cycle (at 150s)
-        // so the last cycle at 150s is also expired (600 + 150 + 1 = 751s after base)
-        let now = base + Duration::from_secs(751);
-        let warned = record_cycle(
-            &mut probe_cycles,
-            serial,
-            now,
-            PROBE_CYCLE_WINDOW,
-            PROBE_CYCLE_THRESHOLD,
-        );
-        assert!(!warned, "cycle after window expiry should not warn");
-
-        // Different serial — independent counter (use fresh HashMap to avoid time ordering issues)
-        let mut probe_cycles2: HashMap<String, Vec<Instant>> = HashMap::new();
-        let base2 = Instant::now();
-        let serial2 = "other-serial";
-
-        // First cycle for other-serial — no warning
-        let now = base2;
-        let warned = record_cycle(
-            &mut probe_cycles2,
-            serial2,
-            now,
-            PROBE_CYCLE_WINDOW,
-            PROBE_CYCLE_THRESHOLD,
-        );
-        assert!(!warned, "different serial should not warn on first cycle");
-
-        // 4 more rapid cycles for other-serial — 5th should warn
-        for i in 1..5 {
-            let now = base2 + Duration::from_secs(i * 10);
-            let warned = record_cycle(
-                &mut probe_cycles2,
-                serial2,
-                now,
-                PROBE_CYCLE_WINDOW,
-                PROBE_CYCLE_THRESHOLD,
-            );
-            if i == 4 {
-                assert!(warned, "5th cycle for other-serial should warn");
-            } else {
-                assert!(!warned, "early cycles for other-serial should not warn");
-            }
+        // The link rests until every drop before that one has left the window
+        // (the last was at +7 s), then starts dropping again. The +601 s drop
+        // still counts, so the fifth drop of the new run crosses once more.
+        assert_eq!(tracker.record_drop(at(608)), None, "the window starts over");
+        for second in 609..611 {
+            assert_eq!(tracker.record_drop(at(second)), None, "drop at +{second}s");
         }
+        assert_eq!(
+            tracker.record_drop(at(611)),
+            crossing,
+            "a link that calmed down crosses again"
+        );
+        assert_eq!(tracker.record_drop(at(612)), None);
     }
 }
