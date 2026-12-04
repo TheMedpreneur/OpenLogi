@@ -7,14 +7,14 @@
 //! cache's freshness window because some firmware/hosts miss lifecycle events
 //! and legacy or voltage battery features have no broadcast API.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::pending;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_lite::StreamExt as _;
 use openlogi_core::device::{DeviceInventory, StandaloneDevice};
 use openlogi_hid::inventory::events::{BacklightUpdate, HidppEventSource, LockKeyUpdate};
-use openlogi_hid::{ChannelRegistry, DeviceIoGate};
+use openlogi_hid::{ChannelRegistry, DeviceIoGate, NodeId};
 use openlogi_ipc::LockKeyChange;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -42,6 +42,37 @@ const INITIAL_FAILURE_LIMIT: u8 = 3;
 /// interface during unplug/replug and hotplug bursts, so a successful empty
 /// snapshot is not immediately destructive for standalone lights.
 const RAW_NODE_MISS_GRACE: u8 = 2;
+
+/// How far back a node's channel retirements are counted.
+const PROBE_CYCLE_WINDOW: Duration = Duration::from_secs(600);
+
+/// Channel retirements of one node inside [`PROBE_CYCLE_WINDOW`] that make
+/// its link unstable.
+const PROBE_CYCLE_THRESHOLD: usize = 5;
+
+/// One node's channels retired for failing probes inside
+/// [`PROBE_CYCLE_WINDOW`], and the one event that crossing
+/// [`PROBE_CYCLE_THRESHOLD`] produces.
+///
+/// A node that goes on failing stays quiet after the crossing: the count never
+/// falls back below the threshold while the retirements keep coming, so the
+/// event is aggregated rather than repeated on every retire/reopen cycle, and
+/// only a node that calmed down can cross again.
+#[derive(Debug, Default)]
+struct ProbeCycleTracker {
+    retirements: Vec<Instant>,
+}
+
+impl ProbeCycleTracker {
+    /// Record a retirement at `now`. Returns `Some(count)` when this is the
+    /// one that crosses the threshold, `None` for every other one.
+    fn record_retirement(&mut self, now: Instant) -> Option<usize> {
+        self.retirements.push(now);
+        self.retirements
+            .retain(|at| now.saturating_duration_since(*at) <= PROBE_CYCLE_WINDOW);
+        (self.retirements.len() == PROBE_CYCLE_THRESHOLD).then_some(self.retirements.len())
+    }
+}
 
 /// What the watcher tells the agent.
 #[derive(Debug)]
@@ -384,6 +415,7 @@ async fn run_watcher(
         hardware,
         refresh_open: true,
         rescans_open: true,
+        probe_cycles: HashMap::new(),
     };
     tokio::select! {
         () = worker.run() => {}
@@ -469,6 +501,8 @@ struct InventoryWorker {
     device_io: DeviceIoGate,
     refresh_open: bool,
     rescans_open: bool,
+    /// Channels retired for failing probes, counted per node.
+    probe_cycles: HashMap<NodeId, ProbeCycleTracker>,
 }
 
 impl InventoryWorker {
@@ -556,7 +590,7 @@ impl InventoryWorker {
         result: Result<Vec<DeviceInventory>, openlogi_hid::InventoryError>,
         started: Instant,
     ) -> bool {
-        let (event, outcome, replaced) = match result {
+        let (event, outcome, replaced, evicted) = match result {
             Ok(inventories) => {
                 let standalone = self.hardware.enumerate_standalone().await;
                 let standalone_failed = standalone.is_err();
@@ -571,13 +605,20 @@ impl InventoryWorker {
                     || standalone_failed
                     || self.state.raw_nodes.has_pending_misses();
                 let replaced = self.enumerator.replaced_channels_last_tick();
+                let evicted: Vec<NodeId> = self.enumerator.evicted_channels_last_tick().to_vec();
                 (
                     Some(event),
                     ScanOutcome::Snapshot { needs_repair },
                     replaced,
+                    evicted,
                 )
             }
-            Err(error) => (self.state.classify(Err(error)), ScanOutcome::Failed, false),
+            Err(error) => (
+                self.state.classify(Err(error)),
+                ScanOutcome::Failed,
+                false,
+                Vec::new(),
+            ),
         };
         if !self.device_io.allows_io() {
             debug!(
@@ -585,6 +626,23 @@ impl InventoryWorker {
                 "device I/O suspended during inventory reconciliation — result discarded"
             );
             return true;
+        }
+        // A node whose probe keeps failing has its channel retired and reopened,
+        // pass after pass, without the inventory ever showing the node offline.
+        // Count each retirement per node and say so once when a node turns
+        // unstable, not again on every cycle.
+        for node in evicted {
+            let tracker = self.probe_cycles.entry(node.clone()).or_default();
+            if let Some(retirements) = tracker.record_retirement(started) {
+                warn!(
+                    node = %node,
+                    retirements,
+                    window_secs = PROBE_CYCLE_WINDOW.as_secs(),
+                    "node probe unstable — {} channel retirements in {} minutes",
+                    retirements,
+                    PROBE_CYCLE_WINDOW.as_secs() / 60
+                );
+            }
         }
         // Request the reconnect re-apply before the snapshot that publishes
         // the replacement channel, so that snapshot carries it out.
