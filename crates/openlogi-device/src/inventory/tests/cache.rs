@@ -392,6 +392,55 @@ async fn a_failed_direct_reprobe_retires_the_channel() {
     );
 }
 
+/// A channel the enumerator retires for failing probes is reported on the pass
+/// that retired it, by node, and on no other pass. That is what lets the agent
+/// count a node's retire/reopen cycles instead of inferring them.
+#[tokio::test]
+async fn a_channel_retired_for_failing_probes_is_reported_on_that_pass() {
+    let info = scripted_node_info("unreachable-direct");
+    let node = info.id.clone();
+    let backend = Arc::new(DirectChannelBackend {
+        node: info,
+        open: rejecting_writes,
+    });
+    let mut enumerator = Enumerator::with_backend(backend);
+    assert!(
+        enumerator.evicted_channels_last_tick().is_empty(),
+        "nothing is reported before the first pass"
+    );
+    enumerator
+        .cache
+        .insert(CacheKey::Direct(node.clone()), stale_pointer_entry());
+
+    enumerator
+        .enumerate()
+        .await
+        .expect("a failed reprobe still settles");
+    assert!(
+        enumerator.evicted_channels_last_tick().is_empty(),
+        "one failed reprobe retires nothing, so reports nothing"
+    );
+
+    enumerator
+        .enumerate()
+        .await
+        .expect("a failed reprobe still settles");
+    assert_eq!(
+        enumerator.evicted_channels_last_tick(),
+        std::slice::from_ref(&node),
+        "the pass that retires the channel reports its node"
+    );
+
+    enumerator
+        .enumerate()
+        .await
+        .expect("a pass over a draining channel still settles");
+    assert!(
+        enumerator.evicted_channels_last_tick().is_empty(),
+        "a pass that retires nothing reports nothing"
+    );
+}
+
 /// A stale direct-device probe whose device answers the ping but not the
 /// re-read keeps its channel and stays published. The ping shows that the
 /// channel delivers replies. Retiring it for a re-read that a lossy Bluetooth

@@ -29,6 +29,8 @@ pub enum Control {
     LcdSegment { id: &'static str },
     /// Touch wheel (Loupedeck CT encoder index `0`).
     Wheel,
+    /// Capacitive touch strip (top edge of main display on Loupedeck CT).
+    TouchStrip,
 }
 
 /// Capability summary derived directly from a [`ConsoleDescriptor`].
@@ -39,6 +41,7 @@ pub struct DescriptorCapabilities {
     pub side_strips: u8,
     pub encoders: u8,
     pub has_wheel: bool,
+    pub has_touch_strip: bool,
     pub rgb_buttons: u8,
     pub haptics: bool,
 }
@@ -67,11 +70,13 @@ impl ConsoleDescriptor {
         let mut side_strips = 0u8;
         let mut encoders = 0u8;
         let mut rgb_buttons = 0u8;
+        let mut has_touch_strip = false;
         for ctrl in &self.controls {
             match ctrl {
                 Control::LcdSegment { .. } => side_strips = side_strips.saturating_add(1),
                 Control::Encoder { .. } => encoders = encoders.saturating_add(1),
                 Control::RgbButton { .. } => rgb_buttons = rgb_buttons.saturating_add(1),
+                Control::TouchStrip => has_touch_strip = true,
                 Control::LcdButton { .. } | Control::Wheel => {}
             }
         }
@@ -81,10 +86,70 @@ impl ConsoleDescriptor {
             side_strips,
             encoders,
             has_wheel: self.wheel.is_some(),
+            has_touch_strip,
             rgb_buttons,
             haptics: self.haptics,
         }
     }
+}
+
+/// Round-button names by control index (`0x0F..=0x1A`).
+///
+/// The one table both [`ct_v2`] and [`button_name`] read, so the descriptor and the
+/// runtime's name→control resolution can never drift apart.
+const ROUND_BUTTONS: [(u8, &str); 12] = [
+    (0x0F, "home"),
+    (0x10, "undo"),
+    (0x11, "keyboard"),
+    (0x12, "return"),
+    (0x13, "save"),
+    (0x14, "fn-left"),
+    (0x15, "up"),
+    (0x16, "left"),
+    (0x17, "fn-right"),
+    (0x18, "down"),
+    (0x19, "right"),
+    (0x1A, "blank"),
+];
+
+/// Page button (RGB workspace keys 0x07..=0x0E) names by control index.
+///
+/// Profiles may override the default workspace-switch behavior by keying bindings
+/// as `[buttons.page-1]` .. `[buttons.page-8]`. This matches the numeric page
+/// index (1-based) used in the default LED logic.
+const PAGE_BUTTONS: [(u8, &str); 8] = [
+    (0x07, "page-1"),
+    (0x08, "page-2"),
+    (0x09, "page-3"),
+    (0x0A, "page-4"),
+    (0x0B, "page-5"),
+    (0x0C, "page-6"),
+    (0x0D, "page-7"),
+    (0x0E, "page-8"),
+];
+
+/// Resolve the profile binding name for a round-button control index.
+///
+/// Real profiles key these bindings by name (`[buttons.fn-left]`); legacy profiles key
+/// them by the numeric index, which callers keep as a fallback.
+#[must_use]
+pub fn button_name(control: u8) -> Option<&'static str> {
+    ROUND_BUTTONS
+        .iter()
+        .find(|(index, _)| *index == control)
+        .map(|(_, name)| *name)
+}
+
+/// Resolve the profile binding name for a page-button control index (0x07..=0x0E).
+///
+/// Profiles may override the default workspace-switch behavior by keying bindings
+/// as `[buttons.page-1]` .. `[buttons.page-8]`. Returns `None` for non-page controls.
+#[must_use]
+pub fn page_button_name(control: u8) -> Option<&'static str> {
+    PAGE_BUTTONS
+        .iter()
+        .find(|(index, _)| *index == control)
+        .map(|(_, name)| *name)
 }
 
 /// Convert an RGB888 pixel slice into RGB565 with the given byte order.
@@ -121,7 +186,7 @@ pub fn descriptor_for(model: ConsoleModel) -> ConsoleDescriptor {
 }
 
 /// Loupedeck CT (v2 firmware): 3×4 LCD grid, 6 encoders, 8 page buttons, 12 console buttons,
-/// 2 LCD side strips, and 240×240 BE touch wheel with haptics.
+/// 2 LCD side strips, capacitive touch strip (top of main display), and 240×240 BE touch wheel with haptics.
 #[must_use]
 pub fn ct_v2() -> ConsoleDescriptor {
     let mut controls = Vec::new();
@@ -143,20 +208,7 @@ pub fn ct_v2() -> ConsoleDescriptor {
             index: 0x04 + i,
         });
     }
-    for (id, index) in [
-        ("home", 0x0F),
-        ("undo", 0x10),
-        ("keyboard", 0x11),
-        ("return", 0x12),
-        ("save", 0x13),
-        ("fn-left", 0x14),
-        ("up", 0x15),
-        ("left", 0x16),
-        ("fn-right", 0x17),
-        ("down", 0x18),
-        ("right", 0x19),
-        ("blank", 0x1A),
-    ] {
+    for (index, id) in ROUND_BUTTONS {
         controls.push(Control::RgbButton { id, index });
     }
     for y in 0..3u16 {
@@ -172,6 +224,7 @@ pub fn ct_v2() -> ConsoleDescriptor {
     controls.push(Control::LcdSegment { id: "left" });
     controls.push(Control::LcdSegment { id: "right" });
     controls.push(Control::Wheel);
+    controls.push(Control::TouchStrip);
 
     ConsoleDescriptor {
         model: ConsoleModel::LoupedeckCt,
@@ -402,6 +455,44 @@ mod tests {
         let mx_caps = descriptor_for(ConsoleModel::MxCreativeConsole).capabilities();
         assert_eq!((mx_caps.grid_cols, mx_caps.grid_rows), (3, 3));
         assert_eq!(mx_caps.encoders, 2);
+    }
+
+    #[test]
+    fn button_name_covers_every_round_button_and_rejects_other_controls() {
+        let expected = [
+            (0x0F, "home"),
+            (0x10, "undo"),
+            (0x11, "keyboard"),
+            (0x12, "return"),
+            (0x13, "save"),
+            (0x14, "fn-left"),
+            (0x15, "up"),
+            (0x16, "left"),
+            (0x17, "fn-right"),
+            (0x18, "down"),
+            (0x19, "right"),
+            (0x1A, "blank"),
+        ];
+        for (control, name) in expected {
+            assert_eq!(button_name(control), Some(name), "control {control:#04x}");
+        }
+        for control in 0x00..=0x0E {
+            assert_eq!(button_name(control), None, "control {control:#04x}");
+        }
+        for control in 0x1B..=u8::MAX {
+            assert_eq!(button_name(control), None, "control {control:#04x}");
+        }
+
+        // The descriptor and the resolver read the same table.
+        let from_descriptor: Vec<_> = ct_v2()
+            .controls
+            .iter()
+            .filter_map(|ctrl| match ctrl {
+                Control::RgbButton { id, index } if *index >= 0x0F => Some((*index, *id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(from_descriptor, expected.to_vec());
     }
 
     #[test]

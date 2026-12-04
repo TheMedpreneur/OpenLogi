@@ -1,5 +1,6 @@
 //! Replay-backed vertical coverage for the agent hardware boundary.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,6 +75,7 @@ async fn failed_confirmation_and_repairs_keep_delayed_work_until_recovery() {
         device_io,
         refresh_open: true,
         rescans_open: true,
+        probe_cycles: HashMap::new(),
     };
     assert!(worker.reconcile(ReconcileTrigger::Initial).await);
     assert!(matches!(
@@ -555,6 +557,7 @@ async fn reopening_a_retired_channel_requests_device_wake_before_its_snapshot() 
         device_io,
         refresh_open: true,
         rescans_open: true,
+        probe_cycles: HashMap::new(),
     };
     let is_device_wake = |event: &InventoryEvent| matches!(event, InventoryEvent::DeviceWake);
 
@@ -621,6 +624,273 @@ async fn reopening_a_retired_channel_requests_device_wake_before_its_snapshot() 
         .expect("the probe exchanges are consumed");
 }
 
+/// A tracing subscriber that records the message of every event it sees, so a
+/// test can read what the watcher surfaced.
+#[derive(Clone, Default)]
+struct EventMessages(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for EventMessages {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message(String);
+
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, "{value:?}");
+                }
+            }
+        }
+
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self.0.lock().unwrap().push(message.0);
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// The loop P5 is about. A node stays listed while its channel is dead, so the
+/// enumerator retires the channel and reopens it, pass after pass, and the
+/// published inventory never shows the node offline. Each retirement is counted
+/// per node: a node whose retirements cross the threshold inside the window is
+/// surfaced once, not again on every cycle.
+#[test]
+fn a_node_that_keeps_getting_retired_is_surfaced_once_per_threshold_crossing() {
+    use super::schedule::{ReconcileTrigger, Schedule, WakeDetector};
+    use std::time::{Instant, SystemTime};
+
+    let node_id = NodeId::from("agent-stale-mouse".to_string());
+    let cassette = HidCassette {
+        schema_version: FIXTURE_SCHEMA_VERSION,
+        name: "agent mouse across a dead handle".to_string(),
+        channel: CHANNEL.to_string(),
+        report_support: ReportSupport::ShortAndLong,
+        exchanges: direct_probe_exchanges(),
+    };
+    let backend = Arc::new(
+        ReplayBackend::new(direct_topology(node_id.clone()), vec![cassette])
+            .expect("valid stale-mouse replay"),
+    );
+    let log = EventMessages::default();
+    let cycles = super::PROBE_CYCLE_THRESHOLD + 1;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the test runtime starts");
+
+    // The watcher's own thread in production; this thread here, so the
+    // subscriber installed for the closure sees everything it logs.
+    //
+    // `tracing` caches, per call site and for the whole process, whether the
+    // site is enabled. While only one dispatcher is alive that decision is
+    // taken on whichever thread reaches a site first, and a parallel test's
+    // thread has no subscriber: it would retire "retiring its channel before
+    // reopen" for every thread, this one included. A second live dispatcher
+    // makes every later decision consult the registered dispatchers instead,
+    // which are both this test's.
+    let registered = tracing::Dispatch::new(log.clone());
+    tracing::subscriber::with_default(log.clone(), || {
+        runtime.block_on(async {
+            let (_signal, device_io) = device_io_channel();
+            let hardware = HardwareContext::injected(backend.clone(), device_io.clone());
+            let registry = ChannelRegistry::default();
+            let (events, mut published) = tokio::sync::mpsc::unbounded_channel();
+            let (_refresh, refresh_requests) = tokio::sync::mpsc::channel(1);
+            let (_rescan, rescans) = tokio::sync::mpsc::channel(1);
+            let (_notifier, hid_events) = openlogi_hid::inventory::events::event_channel();
+            let start = Instant::now();
+            let mut worker = super::InventoryWorker {
+                events,
+                refresh_requests,
+                rescans,
+                enumerator: hardware.enumerator().with_registry(registry.clone()),
+                hardware,
+                state: super::WatchState::default(),
+                hotplug: None,
+                hid_events,
+                schedule: Schedule::new(start),
+                wake_detector: WakeDetector::new(SystemTime::now(), start),
+                device_io,
+                refresh_open: true,
+                rescans_open: true,
+                probe_cycles: HashMap::new(),
+            };
+            assert!(worker.reconcile(ReconcileTrigger::Initial).await);
+            let _ = drain(&mut published);
+
+            // Retire/reopen cycle after retire/reopen cycle. With the channel
+            // dead, two failed probes retire it; with it answering again, one
+            // pass drains the retired channel and the next opens its replacement.
+            for _ in 0..cycles {
+                backend
+                    .set_channel_connection(CHANNEL, ChannelConnection::Disconnected)
+                    .expect("known channel");
+                for _ in 0..2 {
+                    assert!(worker.reconcile(ReconcileTrigger::RepairRetry).await);
+                }
+                backend
+                    .set_channel_connection(CHANNEL, ChannelConnection::Connected)
+                    .expect("known channel");
+                for _ in 0..2 {
+                    assert!(worker.reconcile(ReconcileTrigger::RepairRetry).await);
+                }
+                let _ = drain(&mut published);
+            }
+        });
+    });
+    drop(registered);
+
+    let messages = log.0.lock().unwrap().clone();
+    let retirements = messages
+        .iter()
+        .filter(|message| message.contains("retiring its channel before reopen"))
+        .count();
+    assert_eq!(
+        retirements, cycles,
+        "the enumerator must have retired the channel once per cycle"
+    );
+    let surfaced: Vec<&String> = messages
+        .iter()
+        .filter(|message| message.contains("probe unstable"))
+        .collect();
+    assert_eq!(
+        surfaced.len(),
+        1,
+        "one event for {retirements} retirements, got {surfaced:?}"
+    );
+    assert!(
+        surfaced[0].contains(&format!(
+            "— {} channel retirements in",
+            super::PROBE_CYCLE_THRESHOLD
+        )),
+        "the event carries the count: {}",
+        surfaced[0]
+    );
+}
+
+/// The tracker under a clock the test moves: retirements inside the window
+/// cross the threshold exactly once, retirements that have left the window
+/// stop counting, and a node that calmed down crosses again.
+#[test]
+fn probe_tracker_surfaces_once_per_threshold_crossing() {
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    let mut tracker = super::ProbeCycleTracker::default();
+    let crossing = Some(super::PROBE_CYCLE_THRESHOLD);
+
+    // One retirement a second, well inside the window: only the one that
+    // reaches the threshold is an event.
+    for second in 0..8u64 {
+        assert_eq!(
+            tracker.record_retirement(at(second)),
+            (usize::try_from(second).unwrap() + 1 == super::PROBE_CYCLE_THRESHOLD)
+                .then_some(super::PROBE_CYCLE_THRESHOLD),
+            "retirement at +{second}s"
+        );
+    }
+
+    // Retirements from a moment ago are still inside the window, so a node
+    // that keeps failing stays above the threshold: not a new crossing.
+    assert_eq!(tracker.record_retirement(at(601)), None);
+
+    // The node rests until every retirement before that one has left the
+    // window (the last was at +7 s), then starts failing again. The +601 s
+    // retirement still counts, so the fifth of the new run crosses once more.
+    assert_eq!(
+        tracker.record_retirement(at(608)),
+        None,
+        "the window starts over"
+    );
+    for second in 609..611 {
+        assert_eq!(
+            tracker.record_retirement(at(second)),
+            None,
+            "retirement at +{second}s"
+        );
+    }
+    assert_eq!(
+        tracker.record_retirement(at(611)),
+        crossing,
+        "a node that calmed down crosses again"
+    );
+    assert_eq!(tracker.record_retirement(at(612)), None);
+}
+
+/// The tracker under a steady cadence, the clock moved by the test. A
+/// retirement every 120 s to 150 s keeps exactly five inside the window, so
+/// the count sits at the threshold instead of crossing it: that is one event,
+/// not one per retirement.
+#[test]
+fn probe_tracker_stays_one_event_on_a_cadence_that_sits_at_the_threshold() {
+    use super::{PROBE_CYCLE_THRESHOLD, PROBE_CYCLE_WINDOW, ProbeCycleTracker};
+    use std::time::Instant;
+
+    let events_in_six_hours = |cadence: u64| {
+        let start = Instant::now();
+        let mut tracker = ProbeCycleTracker::default();
+        (0..6 * 3600)
+            .step_by(usize::try_from(cadence).unwrap())
+            .filter(|second| {
+                tracker
+                    .record_retirement(start + Duration::from_secs(*second))
+                    .is_some()
+            })
+            .count()
+    };
+    for cadence in [121, 135, 150] {
+        assert_eq!(
+            events_in_six_hours(cadence),
+            1,
+            "a retirement every {cadence} s"
+        );
+    }
+    // Faster, the count passes the threshold and stays above it: one crossing
+    // all the same. Slower, it never gets there.
+    assert_eq!(events_in_six_hours(120), 1);
+    assert_eq!(events_in_six_hours(151), 0);
+
+    // After a crossing, the count hovers at the threshold and dips to three
+    // without the node ever calming down to the re-arm level: still the one
+    // crossing.
+    let start = Instant::now();
+    let at = |second: u64| start + Duration::from_secs(second);
+    let mut tracker = ProbeCycleTracker::default();
+    let mut events = 0;
+    for second in [0, 1, 2, 3, 4, 601, 603, 605, 1202, 1203, 1204, 1205] {
+        events += usize::from(tracker.record_retirement(at(second)).is_some());
+    }
+    assert_eq!(
+        events, 1,
+        "one crossing while the count hovers at the threshold"
+    );
+
+    // The node rests until the window is empty, then fails again: the fifth
+    // of the new run crosses once more.
+    let rested = 1205 + PROBE_CYCLE_WINDOW.as_secs() + 1;
+    for offset in 0..PROBE_CYCLE_THRESHOLD {
+        let second = rested + u64::try_from(offset).unwrap();
+        events += usize::from(tracker.record_retirement(at(second)).is_some());
+    }
+    assert_eq!(events, 2, "a node that calmed down crosses again");
+}
+
 /// After a wake the capture watchdog can find a direct channel dead long
 /// before inventory's own probes would (#2020). Its report must wake the
 /// worker, which retires the channel without probing it and reopens it, with
@@ -664,6 +934,7 @@ async fn a_capture_dead_channel_report_wakes_the_worker_and_replaces_the_channel
         device_io,
         refresh_open: true,
         rescans_open: true,
+        probe_cycles: HashMap::new(),
     };
     let is_device_wake = |event: &InventoryEvent| matches!(event, InventoryEvent::DeviceWake);
 

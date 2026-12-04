@@ -4,6 +4,30 @@
 //! Protocol core is hardware-agnostic: [`transport::Connection`] is a trait, so
 //! unit and integration tests run without attached hardware via
 //! [`transport::MockTransport`].
+//!
+//! ## Peripheral integration seam
+//!
+//! OpenLogi currently operates two independent device stacks:
+//! - **Logitech HID++** (`openlogi-device`, `openlogi-hid`): vendor 0x046D hard
+//!   filter, Unifying/Bolt receivers, mice/keyboards/keypads/Litra.
+//! - **Loupedeck-family serial** (`openlogi-console`): USB CDC ACM + WebSocket
+//!   framing, Loupedeck CT/Live/S, Razer Stream Controller/X.
+//!
+//! The only bridge between them today is [`ConsoleStep::OpenLogi`] (defined in
+//! `openlogi-console::profile`), which translates a console button press into a
+//! native OpenLogi [`Action`] (e.g. `CycleDpiPreset`, `ToggleSmartShift`,
+//! `EasySwitchChannelN`). There is no generic peripheral bus, no MIDI path, and
+//! no shared device registry.
+//!
+//! A future generic peripheral/MIDI path would attach to the
+//! [`transport::Connection`] trait (the hardware-agnostic byte pipe) and the
+//! [`ConsoleModel`]/[`DeviceIdentity`] discovery types. The [`Device`]
+//! wrapper already operates over any `Connection`, so a new transport
+//! implementation (e.g. MIDI over USB, HID++ raw reports) can be slotted in
+//! without changing the protocol layer. The [`bridge::BridgeClient`] and
+//! [`profile::ConsoleStep`] abstractions are the integration points for
+//! surfacing actions from any new peripheral type into the agent's action
+//! dispatcher.
 
 pub mod bridge;
 pub mod commands;
