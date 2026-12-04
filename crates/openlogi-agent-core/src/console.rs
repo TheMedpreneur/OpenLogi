@@ -1568,6 +1568,16 @@ mod tests {
 
     impl PrismforgeBridgeStub {
         fn spawn() -> Self {
+            Self::spawn_with(true)
+        }
+
+        /// Like the real server rejecting a token it does not recognise: the
+        /// connection is closed after the client's `hello`, without a reply.
+        fn spawn_rejecting() -> Self {
+            Self::spawn_with(false)
+        }
+
+        fn spawn_with(answer: bool) -> Self {
             let listener =
                 std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
             let port = listener.local_addr().expect("the bound port").port();
@@ -1593,6 +1603,9 @@ mod tests {
                         if line.trim().is_empty() {
                             continue;
                         }
+                        if !answer {
+                            return;
+                        }
                         let _ = writeln!(writer, "{{\"state\":{state}}}");
                         let _ = writer.flush();
                     }
@@ -1606,6 +1619,73 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
         }
+    }
+
+    /// A keyboard step, as the shipped profiles write their keystroke fallbacks.
+    fn key(vk: u16, label: &str) -> ConsoleStep {
+        ConsoleStep::Key {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            vk,
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn bridge_hello_rejection_runs_the_keystroke_fallback() {
+        // The real server closes the connection after `hello` when it does not
+        // recognise the token. The tile's bridge step must then fail, so that its
+        // keystroke fallback runs exactly as it does when nothing is listening.
+        let stub = PrismforgeBridgeStub::spawn_rejecting();
+        let profile = ConsoleProfile {
+            id: "prismforge".into(),
+            name: "PrismForge".into(),
+            apps: vec!["prismforge".into()],
+            workspaces: vec![
+                openlogi_console::profile::WorkspaceDef {
+                    name: "One".into(),
+                    cells: vec![ControlDef {
+                        label: "Play / Pause".into(),
+                        steps: vec![ConsoleStep::Bridge {
+                            app: "prismforge".into(),
+                            op: "play_pause".into(),
+                            args: serde_json::json!({}),
+                            // The keystroke first, as the shipped profile writes
+                            // it, then a step whose effect the test can see.
+                            fallback: vec![
+                                key(32, "Space"),
+                                ConsoleStep::Workspace {
+                                    target: "next".into(),
+                                },
+                            ],
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                openlogi_console::profile::WorkspaceDef {
+                    name: "Two".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (ctrl, _obs, _tmp) = controller_with_bridges(&profile, &stub);
+        let runtime = test_action_runtime();
+
+        ctrl.handle_device_event(&touch_end_event(80, 40), &runtime.dispatcher());
+
+        let guard = ctrl.inner.lock().unwrap();
+        assert_eq!(
+            guard.workspace, 1,
+            "the keystroke fallback must run when hello is rejected"
+        );
+        assert_ne!(
+            guard.last_action, "prismforge: play_pause",
+            "an op the bridge rejected is not a completed op"
+        );
     }
 
     /// Helper to create a profile with a touch strip binding.
