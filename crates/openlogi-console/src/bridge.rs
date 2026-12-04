@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -105,20 +105,27 @@ impl AlertBuzzer {
     }
 }
 
+/// The current user's home directory, the root the token files are resolved under.
+fn home_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home))
+}
+
+/// Resolve the shared-secret token path under `home`, preferring an existing CT Studio
+/// token for seamless interop.
+#[must_use]
+pub fn token_path_in(home: &Path) -> PathBuf {
+    let ct_token = home.join(".ct-studio").join("bridge-token");
+    if ct_token.is_file() {
+        return ct_token;
+    }
+    home.join(".config").join("openlogi").join("bridge-token")
+}
+
 /// Resolve the shared-secret token path, preferring existing CT Studio token for seamless interop.
 #[must_use]
 pub fn token_path() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    let ct_token = PathBuf::from(&home).join(".ct-studio").join("bridge-token");
-    if ct_token.is_file() {
-        return Some(ct_token);
-    }
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("openlogi")
-            .join("bridge-token"),
-    )
+    Some(token_path_in(&home_dir()?))
 }
 
 /// Load the shared-secret token from disk, or generate a new 32-char hex token.
@@ -126,16 +133,15 @@ pub fn token_path() -> Option<PathBuf> {
 /// to match the Swift implementation's fail-closed behavior.
 #[must_use]
 pub fn load_or_create_token() -> Option<String> {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    let home = PathBuf::from(home);
+    load_or_create_token_in(&home_dir()?)
+}
 
-    // First, try to read from existing locations (same precedence as token_path)
-    let read_path = token_path()?;
-    if let Ok(t) = std::fs::read_to_string(&read_path) {
-        let trimmed = t.trim().to_string();
-        if trimmed.len() >= 32 {
-            return Some(trimmed);
-        }
+/// [`load_or_create_token`] with the home directory given explicitly.
+#[must_use]
+pub fn load_or_create_token_in(home: &Path) -> Option<String> {
+    // First, try to read from existing locations (same precedence as token_path_in)
+    if let Some(existing) = read_token_file(&token_path_in(home)) {
+        return Some(existing);
     }
 
     // No valid token found — generate a new one and write to PRIMARY location
@@ -149,13 +155,70 @@ pub fn load_or_create_token() -> Option<String> {
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
-    std::fs::write(&primary_path, &token).ok()?;
+    write_private(&primary_path, token.as_bytes()).ok()?;
+    Some(token)
+}
+
+/// Read the token at `path` when it holds a valid one (`32+` characters after
+/// trimming), `None` otherwise. A valid token whose file is readable by group or
+/// other is restricted to its owner on the way out, so one left behind by an
+/// older writer stops being shared.
+fn read_token_file(path: &Path) -> Option<String> {
+    let trimmed = std::fs::read_to_string(path).ok()?.trim().to_string();
+    if trimmed.len() < 32 {
+        return None;
+    }
+    #[cfg(unix)]
+    restrict_to_owner(path);
+    Some(trimmed)
+}
+
+/// Write `secret` to `path` without ever leaving it readable by group or other.
+///
+/// A new file is created with mode `0600` in the same call that creates it, so
+/// there is no moment between "exists" and "restricted". A file that already
+/// exists (a token being replaced) is restricted on its open handle before the
+/// secret is written into it.
+fn write_private(path: &Path, secret: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&primary_path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        // Applied when the call creates the file. The umask can only clear bits.
+        options.mode(0o600);
     }
-    Some(token)
+    let mut file = match options.create_new(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = options.create_new(false).truncate(true).open(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                existing.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            existing
+        }
+        Err(e) => return Err(e),
+    };
+    file.write_all(secret)
+}
+
+/// Restrict `path` to owner read/write when group or other have any access to it.
+///
+/// Best effort: a token this process cannot restrict is still the token in use.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    const GROUP_OR_OTHER: u32 = 0o177;
+    const OWNER_READ_WRITE: u32 = 0o600;
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    if metadata.permissions().mode() & GROUP_OR_OTHER != 0 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(OWNER_READ_WRITE));
+    }
 }
 
 fn random_hex(n: usize) -> String {
@@ -340,43 +403,9 @@ mod tests {
         assert!(b.observe(5, false, t0 + Duration::from_secs(8)));
     }
 
-    // Test helpers that accept an explicit home directory to avoid mutating global env.
-    fn token_path_for_home(home: &std::path::Path) -> Option<std::path::PathBuf> {
-        let ct_token = home.join(".ct-studio").join("bridge-token");
-        if ct_token.is_file() {
-            return Some(ct_token);
-        }
-        Some(home.join(".config").join("openlogi").join("bridge-token"))
-    }
-
-    fn load_or_create_token_for_home(home: &std::path::Path) -> Option<String> {
-        // First, try to read from existing locations (same precedence as token_path)
-        let read_path = token_path_for_home(home)?;
-        if let Ok(t) = fs::read_to_string(&read_path) {
-            let trimmed = t.trim().to_string();
-            if trimmed.len() >= 32 {
-                return Some(trimmed);
-            }
-        }
-
-        // No valid token found — generate a new one and write to PRIMARY location
-        let token = random_hex(32);
-        let primary_path = home.join(".ct-studio").join("bridge-token");
-        if let Some(parent) = primary_path.parent() {
-            fs::create_dir_all(parent).ok()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
-        fs::write(&primary_path, &token).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&primary_path, fs::Permissions::from_mode(0o600));
-        }
-        Some(token)
+    /// Permission bits (`rwxrwxrwx`) of `path`, without the file-type bits.
+    fn mode_bits(path: &std::path::Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
@@ -400,7 +429,7 @@ mod tests {
         .unwrap();
         fs::write(&ol_token, "openlogi-token-0123456789abcdef0123456789abcdef").unwrap();
 
-        let path = token_path_for_home(home).unwrap();
+        let path = token_path_in(home);
         assert_eq!(path, ct_token, "should prefer ~/.ct-studio/bridge-token");
     }
 
@@ -421,7 +450,7 @@ mod tests {
             fs::remove_dir_all(&ct_studio_dir).unwrap();
         }
 
-        let path = token_path_for_home(home).unwrap();
+        let path = token_path_in(home);
         assert_eq!(
             path, ol_token,
             "should fall back to ~/.config/openlogi/bridge-token"
@@ -443,7 +472,7 @@ mod tests {
             fs::remove_dir_all(&openlogi_dir).unwrap();
         }
 
-        let token = load_or_create_token_for_home(home).unwrap();
+        let token = load_or_create_token_in(home).unwrap();
         assert!(
             token.len() >= 32,
             "generated token should be at least 32 chars"
@@ -480,7 +509,7 @@ mod tests {
         let existing = "existing-token-0123456789abcdef0123456789abcdef";
         fs::write(&ct_token, existing).unwrap();
 
-        let token = load_or_create_token_for_home(home).unwrap();
+        let token = load_or_create_token_in(home).unwrap();
         assert_eq!(token, existing, "should return existing valid token");
     }
 
@@ -494,7 +523,7 @@ mod tests {
         let ct_token = ct_studio_dir.join("bridge-token");
         fs::write(&ct_token, "short").unwrap(); // Too short (< 32 chars)
 
-        let token = load_or_create_token_for_home(home).unwrap();
+        let token = load_or_create_token_in(home).unwrap();
         assert!(
             token.len() >= 32,
             "should generate new token when existing is too short"
@@ -503,5 +532,77 @@ mod tests {
 
         let written = fs::read_to_string(&ct_token).unwrap();
         assert_eq!(written.trim(), token);
+    }
+
+    #[test]
+    fn load_or_create_token_tightens_a_world_readable_token_on_read() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+
+        // A token left behind by an older writer with the default umask.
+        let ct_token = home.join(".ct-studio").join("bridge-token");
+        fs::create_dir_all(ct_token.parent().unwrap()).unwrap();
+        let existing = "existing-token-0123456789abcdef0123456789abcdef";
+        fs::write(&ct_token, existing).unwrap();
+        fs::set_permissions(&ct_token, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(mode_bits(&ct_token), 0o644);
+
+        let token = load_or_create_token_in(home).unwrap();
+
+        // The token itself is kept (the server still accepts it), but it is no
+        // longer readable by group or other.
+        assert_eq!(token, existing);
+        assert_eq!(
+            mode_bits(&ct_token),
+            0o600,
+            "a 0644 token must be tightened"
+        );
+    }
+
+    #[test]
+    fn load_or_create_token_is_never_seen_readable_by_others() {
+        // A watcher polls the token path in a tight loop and reports the mode at
+        // the first moment the new secret is there. A writer that creates the
+        // file with default permissions and tightens it afterwards leaves the
+        // secret readable by group/other in between, which the watcher catches
+        // in at least one of the rounds. A file created 0600 from the start, or
+        // restricted before the secret lands in it, is never observable wider,
+        // whatever the interleaving.
+        //
+        // Both paths that write a secret are covered: creating the token file,
+        // and replacing a token that is too short.
+        let mut widest = 0;
+        for replace_short in [false, true] {
+            for _ in 0..25 {
+                let tmp = tempdir().unwrap();
+                let watched = tmp.path().join(".ct-studio").join("bridge-token");
+                if replace_short {
+                    fs::create_dir_all(watched.parent().unwrap()).unwrap();
+                    fs::write(&watched, "short").unwrap();
+                    fs::set_permissions(&watched, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                let trigger = watched.clone();
+                let watcher = std::thread::spawn(move || {
+                    loop {
+                        // The secret has landed once the file exists and no longer
+                        // holds the short placeholder.
+                        let landed = if replace_short {
+                            fs::read_to_string(&trigger).is_ok_and(|t| t.trim().len() >= 32)
+                        } else {
+                            trigger.is_file()
+                        };
+                        if landed {
+                            break mode_bits(&trigger);
+                        }
+                    }
+                });
+                assert!(load_or_create_token_in(tmp.path()).is_some());
+                widest |= watcher.join().unwrap() & 0o077;
+            }
+        }
+        assert_eq!(
+            widest, 0,
+            "the token file was observed readable by group/other as the secret landed"
+        );
     }
 }
