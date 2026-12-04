@@ -17,7 +17,9 @@ use openlogi_console::bridge::{AlertBuzzer, BridgeClient, BridgeEndpoint, load_o
 use openlogi_console::commands::VibratePattern;
 use openlogi_console::discovery::ConsoleModel;
 use openlogi_console::models::{button_name, descriptor_for};
-use openlogi_console::profile::{ConsoleProfile, ConsoleStep, ConsoleStore, normalize_app};
+use openlogi_console::profile::{
+    ConsoleProfile, ConsoleStep, ConsoleStore, ControlDef, normalize_app,
+};
 use openlogi_core::app::ForegroundApp;
 use openlogi_core::binding::Action;
 use openlogi_core::config::ConsoleConfig;
@@ -803,6 +805,17 @@ impl ConsoleController {
         }
     }
 
+    /// The active profile's binding for a page button (`"page-1"`..`"page-8"`),
+    /// workspace-level before profile-level.
+    fn page_button_binding<'a>(guard: &'a ConsoleInner, page_name: &str) -> Option<&'a ControlDef> {
+        let profile = guard
+            .active_profile_idx
+            .and_then(|i| guard.profiles.get(i))?;
+        let ws = profile.workspaces.get(guard.workspace);
+        ws.and_then(|w| w.buttons.get(page_name))
+            .or_else(|| profile.buttons.get(page_name))
+    }
+
     fn execute_steps(&self, steps: &[ConsoleStep], dispatcher: &crate::runtime::ActionDispatcher) {
         for step in steps {
             match step {
@@ -862,39 +875,46 @@ impl ConsoleController {
                 down: true,
             } => {
                 if (0x07..=0x0E).contains(&control) {
-                    // Page buttons (0x07..=0x0E): check for profile/workspace override first.
-                    // Profile-level bindings use keys "page-1".."page-8" in [buttons] or workspace [buttons].
-                    // If no override is configured, fall back to default workspace switch.
+                    // Page buttons (0x07..=0x0E): a profile binding for this page button
+                    // (key "page-1".."page-8", workspace-level before profile-level) replaces
+                    // the default workspace switch — but only once it has steps to run, so a
+                    // binding with nothing for a short press leaves the switch in place.
+                    // The lookup does not depend on `keys_live`: a report-only press on a
+                    // bound page button does nothing rather than running the switch the
+                    // binding replaced.
                     let page = usize::from(control - 0x07);
                     let page_name = page_button_name(control)
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("page-{}", page + 1));
-                    let steps = self
+                    let (keys_live, bound) = self
                         .inner
                         .lock()
-                        .ok()
-                        .filter(|g| g.keys_live)
-                        .and_then(|g| {
-                            let p = g.active_profile_idx.and_then(|i| g.profiles.get(i))?;
-                            let ws = p.workspaces.get(g.workspace);
-                            ws.and_then(|w| w.buttons.get(&page_name))
-                                .or_else(|| p.buttons.get(&page_name))
-                                .map(|b| b.steps.clone())
-                        });
-                    if let Some(steps) = steps {
-                        self.record_input(ConsoleInputEvent {
-                            kind: "page".into(),
-                            index: page,
-                            how: "press".into(),
-                        });
-                        self.execute_steps(&steps, dispatcher);
-                    } else {
-                        let _ = self.set_workspace(page);
-                        self.record_input(ConsoleInputEvent {
-                            kind: "page".into(),
-                            index: page,
-                            how: "press".into(),
-                        });
+                        .map(|g| {
+                            (
+                                g.keys_live,
+                                Self::page_button_binding(&g, &page_name)
+                                    .filter(|b| !b.steps.is_empty())
+                                    .map(|b| b.steps.clone()),
+                            )
+                        })
+                        .unwrap_or((false, None));
+                    self.record_input(ConsoleInputEvent {
+                        kind: "page".into(),
+                        index: page,
+                        how: "press".into(),
+                    });
+                    match bound {
+                        // Nothing bound for this page button: the default workspace switch.
+                        None => {
+                            let _ = self.set_workspace(page);
+                        }
+                        // A bound page button runs its binding, or nothing at all
+                        // while presses are report-only.
+                        Some(steps) => {
+                            if keys_live {
+                                self.execute_steps(&steps, dispatcher);
+                            }
+                        }
                     }
                 } else if (1..=6).contains(&control) {
                     let idx = usize::from(control - 1);
@@ -1935,6 +1955,107 @@ mod tests {
 
         assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
         assert_eq!(obs.snapshot().consoles[0].workspace_name, "Two");
+    }
+
+    /// Three workspaces, and a profile-level binding for `page-3` (visible from
+    /// every workspace) that goes home, so the binding's target (One) differs
+    /// from the default switch's (Three).
+    fn page_button_override_to_home_profile(override_steps: Vec<ConsoleStep>) -> ConsoleProfile {
+        ConsoleProfile {
+            id: "page-btn-home".into(),
+            name: "Page Button Home".into(),
+            home_workspace: 0,
+            workspaces: vec![
+                openlogi_console::profile::WorkspaceDef {
+                    name: "One".into(),
+                    ..Default::default()
+                },
+                openlogi_console::profile::WorkspaceDef {
+                    name: "Two".into(),
+                    ..Default::default()
+                },
+                openlogi_console::profile::WorkspaceDef {
+                    name: "Three".into(),
+                    ..Default::default()
+                },
+            ],
+            buttons: BTreeMap::from([("page-3".into(), control_with_steps(override_steps))]),
+            ..Default::default()
+        }
+    }
+
+    fn go_home() -> Vec<ConsoleStep> {
+        vec![ConsoleStep::Workspace {
+            target: "home".into(),
+        }]
+    }
+
+    #[test]
+    fn page_button_override_is_not_replaced_by_the_default_switch_when_keys_are_report_only() {
+        let profile = page_button_override_to_home_profile(go_home());
+        let runtime = test_action_runtime();
+
+        // Presses are report-only: the binding does not run, and the button it
+        // replaced does not fall through to the default switch either.
+        let (ctrl, obs, _tmp) = controller_with_profile(&profile);
+        ctrl.set_workspace(1).unwrap();
+        ctrl.set_keys_live(false).unwrap();
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::Press {
+                control: 0x09,
+                down: true,
+            },
+            &runtime.dispatcher(),
+        );
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "Two");
+
+        // The same button with presses live runs the binding, not the default.
+        let (ctrl, obs, _tmp) = controller_with_profile(&profile);
+        ctrl.set_workspace(1).unwrap();
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::Press {
+                control: 0x09,
+                down: true,
+            },
+            &runtime.dispatcher(),
+        );
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 0);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "One");
+
+        // A page button without a binding keeps its default switch, report-only or not.
+        let (ctrl, obs, _tmp) = controller_with_profile(&profile);
+        ctrl.set_keys_live(false).unwrap();
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::Press {
+                control: 0x08,
+                down: true,
+            },
+            &runtime.dispatcher(),
+        );
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 1);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "Two");
+    }
+
+    #[test]
+    fn page_button_override_with_no_short_press_steps_keeps_the_default_switch() {
+        // A binding that has nothing to run on a short press must not turn the
+        // page button into a dead button.
+        let profile = page_button_override_to_home_profile(Vec::new());
+        let (ctrl, obs, _tmp) = controller_with_profile(&profile);
+        let runtime = test_action_runtime();
+        ctrl.set_workspace(1).unwrap();
+
+        ctrl.handle_device_event(
+            &openlogi_console::events::DeviceEvent::Press {
+                control: 0x09,
+                down: true,
+            },
+            &runtime.dispatcher(),
+        );
+
+        assert_eq!(ctrl.inner.lock().unwrap().workspace, 2);
+        assert_eq!(obs.snapshot().consoles[0].workspace_name, "Three");
     }
 
     /// Unit test for the probe cycle counter logic (extracted from
