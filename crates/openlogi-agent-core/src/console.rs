@@ -247,8 +247,6 @@ enum ButtonPress {
     /// A page button with nothing bound for a short press: the default switch
     /// to this workspace.
     DefaultPage(usize),
-    /// These long-press steps: the button was held long enough.
-    Long(Vec<ConsoleStep>),
     /// Nothing: the press is still held, or it is a release nobody waits for.
     Held,
 }
@@ -269,13 +267,12 @@ impl HeldButton {
     /// What releasing the button runs, given how long a long press is.
     fn released(self, long_press_after: Duration) -> ButtonPress {
         let held = self.started.elapsed();
-        if held >= long_press_after {
-            return ButtonPress::Long(self.binding.long.clone());
-        }
         // A tap on a page button whose binding has nothing for a short press
         // keeps the default switch, like a button without `long` steps.
         match self.page {
-            Some(page) if self.binding.steps.is_empty() => ButtonPress::DefaultPage(page),
+            Some(page) if held < long_press_after && self.binding.steps.is_empty() => {
+                ButtonPress::DefaultPage(page)
+            }
             _ => ButtonPress::Press {
                 binding: self.binding,
                 toggle_key: self.toggle_key,
@@ -1392,7 +1389,6 @@ impl ConsoleController {
                                 dispatcher,
                             );
                         }
-                        ButtonPress::Long(steps) => self.execute_steps(&steps, dispatcher),
                         ButtonPress::Short | ButtonPress::Held => {}
                     }
                 } else if (1..=6).contains(&control) {
@@ -1439,7 +1435,6 @@ impl ConsoleController {
                                 dispatcher,
                             );
                         }
-                        ButtonPress::Long(steps) => self.execute_steps(&steps, dispatcher),
                         ButtonPress::Short | ButtonPress::Held | ButtonPress::DefaultPage(_) => {}
                     }
                 }
@@ -3171,5 +3166,66 @@ mod tests {
             0,
             "the release runs the long steps resolved at the press"
         );
+    }
+
+    #[test]
+    fn held_button_long_steps_run_nothing_while_presses_are_report_only() {
+        // The round button `fn-left` and the page button `page-1`, each with
+        // long steps that go to the next workspace.
+        let buttons = BTreeMap::from([
+            (
+                "fn-left".into(),
+                ControlDef {
+                    long: go("next"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "page-1".into(),
+                ControlDef {
+                    long: go("next"),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let profile = ConsoleProfile {
+            id: "long-report-only".into(),
+            name: "Long Report Only".into(),
+            home_workspace: 0,
+            workspaces: step_count_workspaces(2),
+            buttons,
+            ..Default::default()
+        };
+        let runtime = test_action_runtime();
+        let workspace = |ctrl: &ConsoleController| ctrl.inner.lock().unwrap().workspace;
+
+        for (control, kind) in [
+            (0x14u8, "round button fn-left"),
+            (0x07, "page button page-1"),
+        ] {
+            let hold = |ctrl: &ConsoleController| {
+                ctrl.handle_device_event(&button_event(control, true), &runtime.dispatcher());
+                ctrl.handle_device_event(&button_event(control, false), &runtime.dispatcher());
+            };
+
+            // The control: with presses live, the hold runs the long steps.
+            let (ctrl, _obs, _tmp) = controller_with_profile(&profile);
+            set_long_press_after(&ctrl, Duration::ZERO);
+            hold(&ctrl);
+            assert_eq!(
+                workspace(&ctrl),
+                1,
+                "the control, {kind}: a held button runs its long steps"
+            );
+
+            ctrl.set_workspace(0).unwrap();
+            ctrl.set_keys_live(false).unwrap();
+            hold(&ctrl);
+            assert_eq!(
+                workspace(&ctrl),
+                0,
+                "{kind}: a held button runs nothing while presses are report-only"
+            );
+        }
     }
 }
