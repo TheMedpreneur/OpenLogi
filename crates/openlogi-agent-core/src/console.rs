@@ -1530,6 +1530,10 @@ impl ConsoleController {
                 });
                 let pressed = self
                     .with_state(|g| {
+                        // The release of touch `id`, wherever it lifts: a
+                        // touch that went down in the strip band and lifts
+                        // here takes that start with it.
+                        g.press_started.remove(&PressKey::Strip(id));
                         let held = take_held(g, PressKey::Touch(id));
                         let tile = g
                             .active_profile_idx
@@ -1567,6 +1571,9 @@ impl ConsoleController {
                 });
                 let pressed = self
                     .with_state(|g| {
+                        // And a touch that went down on a tile and lifts here
+                        // takes its tile start with it.
+                        g.press_started.remove(&PressKey::Touch(id));
                         let held = take_held(g, PressKey::Strip(id));
                         let strip = g
                             .active_profile_idx
@@ -3227,5 +3234,88 @@ mod tests {
                 "{kind}: a held button runs nothing while presses are report-only"
             );
         }
+    }
+
+    #[test]
+    fn a_touch_that_lifts_on_the_other_surface_takes_its_start_with_it() {
+        use openlogi_console::events::{DeviceEvent, TouchPhase};
+
+        // Tile 2 (third of the top row) and the strip each run their short
+        // steps on a tap and their long steps when held.
+        let cell = ControlDef {
+            steps: go("w1"),
+            long: go("w2"),
+            ..Default::default()
+        };
+        let strip = openlogi_console::profile::TouchStripDef {
+            steps: go("w1"),
+            long: go("w2"),
+            ..Default::default()
+        };
+        let mut workspaces = step_count_workspaces(3);
+        workspaces[0].cells = vec![ControlDef::default(), ControlDef::default(), cell];
+        workspaces[0].strip = Some(strip);
+        let profile = ConsoleProfile {
+            id: "crossed-touch".into(),
+            name: "Crossed Touch".into(),
+            home_workspace: 0,
+            workspaces,
+            ..Default::default()
+        };
+        let runtime = test_action_runtime();
+        // Past this a press is long; the taps below take far less.
+        let long_press_after = Duration::from_secs(1);
+        let workspace = |ctrl: &ConsoleController| ctrl.inner.lock().unwrap().workspace;
+        // A touch going down and lifting, as a pair of device events. Tile
+        // 2's touch column is x 180..270: y 40 is on the tile, y 2 is in the
+        // strip band above it. Every event carries touch id 5.
+        let on_tile = (touch_move_event(200, 40), touch_end_event(200, 40));
+        let in_strip = (
+            DeviceEvent::TouchStrip {
+                phase: TouchPhase::Move,
+                x: 200,
+                id: 5,
+            },
+            touch_end_event(200, 2),
+        );
+        let tap = |ctrl: &ConsoleController, touch: &(DeviceEvent, DeviceEvent)| {
+            ctrl.handle_device_event(&touch.0, &runtime.dispatcher());
+            ctrl.handle_device_event(&touch.1, &runtime.dispatcher());
+        };
+        let crossed = |ctrl: &ConsoleController,
+                       down: &(DeviceEvent, DeviceEvent),
+                       up: &(DeviceEvent, DeviceEvent)| {
+            ctrl.handle_device_event(&down.0, &runtime.dispatcher());
+            ctrl.handle_device_event(&up.1, &runtime.dispatcher());
+        };
+
+        let (tiles, _obs_tiles, _tmp_tiles) = controller_with_profile(&profile);
+        let (strip, _obs_strip, _tmp_strip) = controller_with_profile(&profile);
+        set_long_press_after(&tiles, long_press_after);
+        set_long_press_after(&strip, long_press_after);
+
+        // Down on tile 2 and lifted in the strip band; and down in the strip
+        // band and lifted on tile 2.
+        crossed(&tiles, &on_tile, &in_strip);
+        crossed(&strip, &in_strip, &on_tile);
+        // Each ran the short steps of the surface it lifted on. Back to `w0`,
+        // so the taps below show what they ran.
+        tiles.set_workspace(0).unwrap();
+        strip.set_workspace(0).unwrap();
+
+        // Well past the long-press threshold, each surface gets a quick tap.
+        std::thread::sleep(long_press_after + Duration::from_millis(100));
+        tap(&tiles, &on_tile);
+        assert_eq!(
+            workspace(&tiles),
+            1,
+            "a tap on tile 2 after a touch lifted from it into the strip band is a short press"
+        );
+        tap(&strip, &in_strip);
+        assert_eq!(
+            workspace(&strip),
+            1,
+            "a tap on the strip after a touch lifted from it onto tile 2 is a short press"
+        );
     }
 }
